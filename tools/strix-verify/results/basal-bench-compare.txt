@@ -1,0 +1,17 @@
+reference        other            flips agreement      95% interval bit-identical max ref margin of a flip
+u32.eager.json   u32.strix.json      13    0.9935   0.9889-0.9962         0/2000                    0.215
+u32.eager.json   u1.eager.json       14    0.9930   0.9883-0.9958         0/2000                    0.215
+u32.eager.json   u1.strix.json       13    0.9935   0.9889-0.9962         0/2000                    0.215
+u32.eager.json   f32.strix.json      13    0.9935   0.9889-0.9962         0/2000                    0.215
+u32.strix.json   u1.eager.json       13    0.9935   0.9889-0.9962         0/2000                    0.053
+u32.strix.json   u1.strix.json       20    0.9900   0.9846-0.9935       155/2000                    0.101
+u32.strix.json   f32.strix.json      20    0.9900   0.9846-0.9935       155/2000                    0.101
+u1.eager.json    u1.strix.json       11    0.9945   0.9902-0.9969         0/2000                    0.139
+u1.eager.json    f32.strix.json      11    0.9945   0.9902-0.9969         0/2000                    0.139
+u1.strix.json    f32.strix.json       0    1.0000   0.9981-1.0000      2000/2000                    0.000
+
+u32.eager.json   accuracy 0.6605 on 2000
+u32.strix.json   accuracy 0.6615 on 2000
+u1.eager.json    accuracy 0.6625 on 2000
+u1.strix.json    accuracy 0.6605 on 2000
+f32.strix.json   accuracy 0.6605 on 2000

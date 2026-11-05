@@ -210,6 +210,39 @@ WORK=~/floor ./basal-strix-verify.sh gates                        # eager-packed
 
 If eager-packed and eager fp32 also stay under 99.5% against eager there, the bar is below the bf16 floor of that set.
 
+## basal-bench (2026-11-05)
+
+The same 2,000 test-split decisions through basal's own offline benchmark, unchanged (basal 2.5.3 in `~/basal-env`),
+with eager bf16 as the reference (`--modes eager strix`; basal-bench's default reference is eager fp32). `bench/`:
+
+- `make_items.py`: one simple item per question, in the text and options the server renders (`basal.server.to_items`).
+- `bench_dump.py`: basal-bench's `main()`, saving every mode's decisions; `BENCH_CHUNK=1` runs one item per call,
+  `BENCH_NOTIME=1` skips the timings.
+- `compare.py`: pairwise flips, Wilson interval, bit-identical decisions, accuracy.
+- `run_bench.sh`: the three runs below and the comparison (`OUT=~/strix-verify/bench ./run_bench.sh`, ~1.5 h).
+
+basal-bench differs from the server runs above: one question per item instead of five per request, raw two-order
+probabilities (no calibration temperatures), and every mode's decisions computed 32 items (64 prompts) per
+`run_shared` call, so its reference is eager at 32 items per call, not eager one prompt at a time.
+
+| run | vs eager, 32 per call | vs eager, 1 per call | accuracy |
+|---|---|---|---|
+| eager bf16, 32 per call (basal-bench as shipped) | reference | 0.9930 (14) | 0.6605 |
+| eager bf16, 1 per call | 0.9930 (14) | reference | 0.6625 |
+| **strix 2.5.3, 32 per call (basal-bench as shipped)** | **0.9935 (13)**, 95% 0.9889–0.9962 | 0.9935 (13) | 0.6615 |
+| strix 2.5.3, 1 per call | 0.9935 (13) | 0.9945 (11) | 0.6605 |
+| strix of this branch, 32 per call | 0.9935 (13) | 0.9945 (11) | 0.6605 |
+
+- Strix is as close to eager as eager is to itself between 32 items per call and one.
+- Batch dependence: eager changes 14 decisions between 32 per call and one (no item keeps every probability), strix
+  2.5.3 changes 20 (155 items keep every probability). This branch at 32 per call equals strix 2.5.3 at one per call
+  in every probability of all 2,000 items.
+- 10 of strix's 13 flips and 11 of eager's 14 have a reference margin under 0.05 (raw probabilities), none over 0.25.
+- basal-bench timings (u32 run): strix 5.2 decisions/s vs eager 1.0; both orders at batch 1, median 255 vs 894 ms.
+
+Raw numbers: `results/basal-bench-compare.txt`, `results/basal-bench-summary.json`; answer files in
+`~/strix-verify/bench` on the box.
+
 ## Files
 
 | file | what |
@@ -221,6 +254,8 @@ If eager-packed and eager fp32 also stay under 99.5% against eager there, the ba
 | `results/bench-ab.json`, `results/bench-ab-unit-tiles.json` | `bench_ab.py`, 7f4628f vs the padding version and vs the unit tiles |
 | `results/gates-7f4628f.json` | 7f4628f one at a time and 8 in flight (`~/strix-verify/unpatched/`) |
 | `results/gates-1ulp.json` | strix vs strix with one value moved one bf16 step |
+| `bench/` | the basal-bench runs (section above): `run_bench.sh`, `make_items.py`, `bench_dump.py`, `compare.py` |
+| `results/basal-bench-compare.txt`, `results/basal-bench-summary.json` | their pairwise table and basal-bench's own summary (timings) |
 | `experiments/` | `exact_probe.py` (strix ops vs stock ops, bit for bit) and `serve_perturb.py` (the one-step server), current API; `serve_capture.py` (server that records every `run_shared` call), `replay.py` (alone vs batched per group, fix variants), `trace.py` (first differing op), `isolate.py` (which input moves the last row), `rowdep.py`, `exp_split.py`, `exp_real.py`, the padding version's API |
 
 This directory is verification tooling, not part of the upstream change: drop the commit that adds it before a PR
