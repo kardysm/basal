@@ -12,13 +12,15 @@ import asyncio
 import json
 import math
 import statistics
+import sys
 import time
 from pathlib import Path
 
 import httpx
 
 from . import synth
-from .bench import DEFAULT_QUESTIONS, load_questions
+from .bench import DEFAULT_QUESTIONS, questions_or_exit
+from .cli import add_api_key, headers, refused
 
 
 def body(q, early_exit=None, questions=1):
@@ -37,17 +39,39 @@ def body(q, early_exit=None, questions=1):
     return b
 
 
+def request_bodies(a, n):
+    """n request bodies: synthetic items, or the simple items of --questions (a small file reused); SystemExit when
+    there is none (a file of full requests only, or an empty one), which would loop for ever doubling no bodies."""
+    qs = synth.items(n, a.synthetic, a.seed, long_frac=a.long_frac) if a.synthetic else questions_or_exit(a.questions, n)
+    bodies = [body(q, a.early_exit, a.questions_per_request) for q in qs]
+    if not bodies and n > 0:
+        raise SystemExit(f"basal-loadtest: no simple items in {' '.join(map(str, a.questions))} (lines with \"state\", "
+                         "\"question\" and \"options\"; full requests with \"questions\" are not used)")
+    while len(bodies) < n:  # small question files are reused
+        bodies += bodies
+    return bodies
+
+
+def nonnegative(s):
+    v = int(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"{s}: must be 0 or more")
+    return v
+
+
 async def run(a):
+    if a.n_seq < 1:
+        raise SystemExit("basal-loadtest: --n-seq must be at least 1")
     # warm-up, sequential and concurrent phases ask different requests (as far as the questions go), so an engine with
     # a prefix cache across requests (vLLM, SGLang, llama.cpp) cannot answer a timed request from an earlier phase
     n = 10 + a.n_seq + a.n_conc
-    qs = synth.items(n, a.synthetic, a.seed, long_frac=a.long_frac) if a.synthetic else load_questions(a.questions, n)
-    bodies = [body(q, a.early_exit, a.questions_per_request) for q in qs]
-    while len(bodies) < n:  # small question files are reused
-        bodies += bodies
-    async with httpx.AsyncClient(timeout=300) as c:
+    bodies = request_bodies(a, n)
+    async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None))) as c:
         for b in bodies[:10]:  # warm-up
-            (await c.post(a.url, json=b)).raise_for_status()
+            r = await c.post(a.url, json=b)
+            if refused(a.url, r.status_code, getattr(a, "api_key", None)):
+                raise SystemExit(f"basal-loadtest: {refused(a.url, r.status_code, a.api_key)}")
+            r.raise_for_status()
         lat = []
         for b in bodies[10: 10 + a.n_seq]:
             t0 = time.perf_counter()
@@ -60,7 +84,10 @@ async def run(a):
         async def one(b):
             async with sem:
                 t0 = time.perf_counter()
-                r = await c.post(a.url, json=b)
+                try:
+                    r = await c.post(a.url, json=b)
+                except httpx.HTTPError:  # a timeout or a refused connection is an error, it does not end the run
+                    return time.perf_counter() - t0, 0
                 return time.perf_counter() - t0, r.status_code
 
         t0 = time.perf_counter()
@@ -74,6 +101,7 @@ async def run(a):
                    questions_per_s=len(ok) * a.questions_per_request / wall)
     print(json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in out.items()}))
     if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
 
 
@@ -85,8 +113,11 @@ async def determinism(a, bodies):
     def probs(r):
         r.raise_for_status()
         return [list(ans["probabilities"].values()) for ans in r.json()["answers"].values()]
-    async with httpx.AsyncClient(timeout=300) as c:
-        alone = [probs(await c.post(a.url, json=b)) for b in probe]
+    async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None))) as c:
+        first = await c.post(a.url, json=probe[0])
+        if refused(a.url, first.status_code, getattr(a, "api_key", None)):
+            raise SystemExit(f"basal-loadtest: {refused(a.url, first.status_code, a.api_key)}")
+        alone = [probs(first)] + [probs(await c.post(a.url, json=b)) for b in probe[1:]]
         sem = asyncio.Semaphore(a.concurrency)
 
         async def one(b):
@@ -95,13 +126,17 @@ async def determinism(a, bodies):
         mixed = [x for pair in zip(probe, other) for x in pair]
         res = await asyncio.gather(*[one(b) for b in mixed])
     loaded = [probs(r) for r in res[::2]]
-    diffs = [max(abs(x - y) for pa, qa in zip(p, q) for x, y in zip(pa, qa)) for p, q in zip(alone, loaded)]
+    gap = lambda x, y: abs(x - y) if math.isfinite(x) and math.isfinite(y) else 1.0  # noqa: E731  NaN or inf (inf - inf is NaN) is the largest possible change, not a skipped comparison
+    diffs = [1.0 if [len(pa) for pa in p] != [len(qa) for qa in q] else  # an answer that vanished under load: the largest |dp|
+             max(gap(x, y) for pa, qa in zip(p, q) for x, y in zip(pa, qa)) for p, q in zip(alone, loaded)]
     top = lambda ps: max(range(len(ps)), key=ps.__getitem__)  # noqa: E731
     flips = sum(top(pa) != top(qa) for p, q in zip(alone, loaded) for pa, qa in zip(p, q))
     out = dict(url=a.url, determinism=dict(requests=n, identical=sum(d == 0.0 for d in diffs), max_abs_diff=max(diffs),
-                                           decision_flips=flips, concurrency=a.concurrency))
+                                           decision_flips=flips, concurrency=a.concurrency,
+                                           load_errors=sum(r.status_code != 200 for r in res[1::2])))
     print(json.dumps(out))
     if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
 
 
@@ -119,20 +154,22 @@ def main():
     ap.add_argument("--questions-per-request", dest="questions_per_request", type=int, default=1, choices=range(1, 6),
                     help="2-5: that many fixed questions over each item's state in one request (SOAM)")
     ap.add_argument("--n-seq", dest="n_seq", type=int, default=200)
-    ap.add_argument("--n-conc", dest="n_conc", type=int, default=1000)
+    ap.add_argument("--n-conc", dest="n_conc", type=nonnegative, default=1000)
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--early-exit", dest="early_exit", default=None)
-    ap.add_argument("--determinism", type=int, default=0,
+    ap.add_argument("--determinism", type=nonnegative, default=0,
                     help="N: compare N answers given alone and under load (instead of the load test)")
     ap.add_argument("--out", default=None)
+    add_api_key(ap)
     a = ap.parse_args()
+    if a.concurrency < 1:
+        raise SystemExit("basal-loadtest: --concurrency must be at least 1")
     if a.determinism:
-        n = 2 * a.determinism
-        qs = synth.items(n, a.synthetic, a.seed, long_frac=a.long_frac) if a.synthetic \
-            else load_questions(a.questions, n)
-        bodies = [body(q, a.early_exit, a.questions_per_request) for q in qs]
-        while len(bodies) < n:
-            bodies += bodies
+        n = a.determinism
+        bodies = request_bodies(a, 2 * n)
+        if len({json.dumps(b, sort_keys=True) for b in bodies[:2 * n]}) < 2 * n:  # probe and mixed-in requests
+            print("warning: fewer than 2 x N distinct requests: the mixed pass repeats requests of the probe "
+                  "(a weaker test; give more questions or --synthetic)", file=sys.stderr)
         return asyncio.run(determinism(a, bodies))
     asyncio.run(run(a))
 

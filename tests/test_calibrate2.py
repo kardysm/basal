@@ -40,8 +40,8 @@ def test_bucket_temperatures_are_fitted_where_there_are_enough_decisions():
     assert kept["temperature_per_bucket"]["choice"]["27-255"] == 1.7     # --min-blend 0: the shipped one is kept
     assert 1.6 < cal["temperature_per_prim"]["noul"] < 2.5
     assert set(report["buckets"]) == {name for name, _, _ in BUCKETS}
-    one, _ = fit(data, {}, [0.05], 50, fmt=1)  # format 1: the 1.5 file, no buckets
-    assert "temperature_per_bucket" not in one and "prompt" not in one
+    one, _ = fit(data, {}, [0.05], 50, fmt=1)  # format 1: no buckets, and its format said (basal-serve checks it)
+    assert "temperature_per_bucket" not in one and one["prompt"] == 1
 
 
 def test_table_shows_the_temperatures_as_served():
@@ -142,7 +142,7 @@ def test_end_to_end_writes_file_2_and_the_server_applies_the_buckets(tmp_path, e
     assert cal["prompt"] == 2 and cal["engine"] == "eager" and cal["fitted_on"]["orders"] == 1  # format 2: one order
     b = cal["temperature_per_bucket"]["choice"]
     assert 1.1 < b["2-10"] < 2.0 and 1.9 < b["11-26"] < 3.2 and "27-255" not in b
-    srv = Server(parser().parse_args(["--mode", "eager", "--calibration", str(out)]))
+    srv = Server(parser().parse_args(["--mode", "eager", "--model", "stub", "--calibration", str(out)]))
     assert srv.cal == cal and srv.fmt == 2
     assert temperature(srv.cal, "choice", 15) == b["11-26"] and temperature(srv.cal, "choice", 40) == \
         cal["temperature_per_prim"]["choice"]

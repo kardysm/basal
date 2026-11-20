@@ -1,4 +1,4 @@
-# basal 2.5
+# basal 2.8.1
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--2.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-20-6acd1712a8e443c86cd576fc)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--omni--1.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-omni-10-6acea28e8b5baed2db475c1f)
@@ -8,6 +8,7 @@
 
 Inference engine and models for **basal-2.0** and **basal-omni-1.0**: small, fast, calibrated *typed-decision* models
 for Polish and English. The basal-omni models also take **images and audio** in a request (experimental).
+**basal-omni-2.0-mini (preview)** is now available ([Models](#models)).
 
 **What it is.** basal is inspired by *System 1* (fast, intuitive) decision models such as Jev: instead of a chatbot
 that writes an answer, the model reads a **state** (a message, a document, a case file, retrieved passages, an agent
@@ -24,11 +25,24 @@ answers, and triage with a confidence threshold that sends uncertain cases to a 
 
 ## Contents
 
-- [What is new in basal 2.5](#what-is-new-in-basal-25) · [Models](#models) · [Results](#results) · [Quick start](#quick-start) · [API](#api)
+- [What is new in basal 2.8](#what-is-new-in-basal-28) · [Models](#models) · [Results](#results) · [Quick start](#quick-start) · [API](#api)
 - [Images and audio: basal-omni](#images-and-audio-basal-omni-experimental) · [MCP for agents](#mcp-basal-as-a-tool-for-agents) · [Documentation](#documentation)
 - [Limitations](#limitations) · [Previous releases](#previous-releases) · [Citation](#citation) · [Contributors](#contributors) · [License](#license)
 
-## What is new in basal 2.5
+## What is new in basal 2.8
+
+2.8.1 (15 November 2026): a fix for the `-FP8` checkpoints. The modes that cannot read their scales (`--mode eager`
+and `mps`, and the default mode on many GPUs) loaded them without the scales and served wrong answers with no error;
+they now refuse them before any download and name `--mode fast` or `--mode vllm`. Every other start answers as in
+2.8.0. [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-281).
+
+2.8.0 (8 November 2026): the 3.0 groundwork with answers unchanged. One calibration core, requests bounded before any
+work, the long lane on by default (short requests no longer wait behind long documents), basal-run resumes an
+interrupted run and stops when the server goes away, and your own calibration survives a model-card update. Fixes
+from a second bug hunt; contributions from Dariusz Koryto, Rafal Wiktorowicz, Miłosz Kucharski and Marcin Brzeżański.
+[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-280).
+
+### Earlier: basal 2.5 and 2.6
 
 Released 2 November 2026. Default answers to decision requests are byte-identical to 2.4.1; what is new is opt-in
 unless a line says otherwise. All changes and the known limits: [WHATS_NEW](docs/WHATS_NEW.md).
@@ -41,6 +55,21 @@ answered as `choice`. [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-252).
 2.5.3 (4 November 2026): bug fixes; `basal-run --preset` works again, presets pick the Polish wording for short
 Polish text without diacritics, and `basal-attach` works on Windows without symlink rights.
 [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-253).
+
+2.5.4 (5 November 2026): bug fixes; malformed requests are refused before the run, request text cannot forge a turn,
+`basal-prepare` prepares the engine `basal-serve` runs, and the CLIs, the router and `--ui` handle inputs they
+failed on. [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-254).
+
+2.5.5 (6 November 2026): bug fixes; the client's API key goes with each request instead of into a shared HTTP client,
+SIGTERM runs `basal-serve`'s exit handlers, `basal-selfcheck` no longer passes a server it barely compared, and
+the CLIs, the MCP bridge and the GGUF export handle inputs they failed on.
+[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-255).
+
+2.6.0 (7 November 2026): bug fixes, most of them contributed. A client that disconnects cancels its request, behind
+basal-router too; files saved on Windows (BOM, UTF-16) are read; and every start answers the same: basal-2.0 in
+`--mode fast`, and basal-omni-pico on the RTX PRO 6000 Blackwell and in `--mode eager`. Some answers change, each to
+fix a bug: images, amounts written with special spaces, a typeset minus and a truncated Polish state are read as
+meant. [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-260).
 
 - **Changes on the default path**: in a request with task questions, a question named `<task>::<part>` is refused (HTTP
   422, #59); error bodies gain `code` (#62); `GET /v1/models` lists the certified thresholds and the context (#64);
@@ -77,6 +106,7 @@ Polish text without diacritics, and `basal-attach` works on Windows without syml
 |---|---|---|---|
 | **basal-omni-pico** | 0.8B (Qwen3.5-0.8B) | the smallest basal model: text decisions on a CPU or a small GPU (Werdykt 0.660); `--mode fast` on CUDA from basal 2.4 (with flash-linear-attention; 2.3.2-2.3.x: `--mode eager`), `--mode gguf` on the CPU | [`Remek/basal-omni-pico`](https://huggingface.co/Remek/basal-omni-pico) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-pico-GGUF) |
 | **basal-omni-1.0-mini** | 4B (Gemma 4 E4B) | decisions about text, images and audio; about 16 GB of GPU memory | [`Remek/basal-omni-1.0-mini`](https://huggingface.co/Remek/basal-omni-1.0-mini) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-mini-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.0-mini-MLX) |
+| **basal-omni-2.0-mini (preview)** | 4B (Gemma 4 E4B) | typed decisions about text, read two-way; preview of the 2.0 mini (the final 2.0 family nano / mini / max / ultra comes later); about 21 GB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini-preview`](https://huggingface.co/Remek/basal-omni-2.0-mini-preview) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-preview-GGUF) (experimental, one-way) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-preview-MLX) (experimental, one-way) |
 | **basal-omni-1.0-max** | 12B | the default 12B model (Werdykt 0.823); text, images and audio; about 24 GB of GPU memory | [`Remek/basal-omni-1.0-max`](https://huggingface.co/Remek/basal-omni-1.0-max) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-max-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-max-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.0-max-MLX) |
 | **basal-omni-1.1-max** | 12B | *experimental task model*: better on `classify`, `verify`, `compress` and `extract`, slightly behind 1.0-max on general decisions (Werdykt 0.821) | [`Remek/basal-omni-1.1-max`](https://huggingface.co/Remek/basal-omni-1.1-max) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.1-max-MLX) |
 | **basal-omni-1.0-ultra** | 31B (Gemma 4 31B) | highest Werdykt score of the basal models (0.879); text and images (no audio); 59 GB of bf16 weights | [`Remek/basal-omni-1.0-ultra`](https://huggingface.co/Remek/basal-omni-1.0-ultra) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-ultra-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-ultra-GGUF) |
@@ -111,7 +141,7 @@ NVIDIA GPU, with [uv](https://docs.astral.sh/uv/) in a fresh environment:
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+uv pip install "basal[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --port 8000
 ```
 
@@ -120,8 +150,19 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   CUDA than your driver. DGX Spark and B300: the cu130 build ([docs/HARDWARE.md](docs/HARDWARE.md)).
 - The first start in `--mode fast` compiles the model (several minutes); `--mode fast-nocompile` starts in seconds.
 
-Apple Silicon: the same with `uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"`
-(no torch step) and `basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000`.
+Apple Silicon, with the native arm64 Python (`--python 3.12` can take an x86_64 one under Rosetta) and no torch step:
+
+```bash
+uv python install cpython-3.12-macos-aarch64-none
+uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-env && source ~/basal-env/bin/activate
+uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
+basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
+```
+
+`uname -m` prints `arm64` in a terminal that does not run under Rosetta (`x86_64` under Rosetta). An environment made
+earlier under Rosetta keeps its x86_64 packages under `--allow-existing`: if
+`grep -l x86_64 ~/basal-env/lib/python3*/site-packages/*.dist-info/WHEEL` lists any, make it once with `--clear` in
+place of `--allow-existing`.
 
 Ask questions with curl. Several questions about one state go into one request and share the state; each answer has a
 probability for every option, the chosen key and the confidence ([response](docs/API.md#response)):
@@ -167,7 +208,7 @@ The basal-omni models answer the same questions; with `--media on` a request may
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal[media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+uv pip install "basal[media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 basal-serve --model Remek/basal-omni-1.0-mini --mode eager --media on --port 8000   # or Remek/basal-omni-1.0-max
 ```
 
@@ -183,7 +224,7 @@ a stdio bridge for hosts that start local processes. Protect HTTP and MCP reques
 `127.0.0.1` ([SERVING](docs/SERVING.md#api-access), [MCP](docs/MCP.md)).
 
 ```bash
-uv pip install "basal[fp8,mcp] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+uv pip install "basal[fp8,mcp] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --host 127.0.0.1 --port 8000 --mcp on
 claude mcp add --transport http basal http://127.0.0.1:8000/mcp     # Claude Code; other hosts take the same URL
 ```

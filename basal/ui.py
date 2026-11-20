@@ -11,8 +11,10 @@ page polled in the last 10 seconds; never a torch.cuda call. With --ui off (the 
 imported and basal-serve handles requests as without it.
 
 --ui full also keeps references to the last RECENT requests' parsed bodies and their answers (the bytes already sent),
-no copy and no serialisation on the request path; GET /ui/request/<id> serialises one of them when the page asks
-(behind the same key check as /ui/state). They live in memory only, like everything here."""
+no copy and no serialisation on the request path, at most FULL_BYTES of them (their bodies and answers as sent, the
+newest always); GET /ui/request/<id> serialises one of them when the page asks
+(behind the same key check as /ui/state; with --api-keys, only for the key that made the request or an admin key: the
+keys are clients, who do not read each other's documents). They live in memory only, like everything here."""
 import bisect
 import itertools
 import json
@@ -31,6 +33,7 @@ HERE = Path(__file__).parent
 RING = 16384  # requests kept (recent rows, the last minute's rates and percentiles; folded into the totals at a read)
 FOLD = 2048  # requests folded into the totals at one read at most (a read's work stays bounded; the rest at the next)
 RECENT = 200  # rows of the recent-requests table
+FULL_BYTES = 256 * 2**20  # --ui full: the kept requests' bodies and answers together (as sent), the oldest dropped first
 MEMO_S = 1.0  # GET /ui/state is built at most once per MEMO_S, however many pages poll it
 IDLE_S = 10.0  # telemetry stops sampling this long after the last GET /ui/state
 DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions")  # the routes whose requests are recorded
@@ -123,10 +126,11 @@ def redact(name, value):
     return value
 
 
-def versions():
-    """Installed versions of the packages basal can serve with (metadata only: nothing is imported)."""
+def versions(packages=PACKAGES):
+    """Installed versions of the packages basal can serve with (metadata only: nothing is imported); basal-router's UI
+    asks for its own packages."""
     out = {}
-    for p in PACKAGES:
+    for p in packages:
         try:
             out[p] = metadata.version(p)
         except metadata.PackageNotFoundError:
@@ -160,7 +164,8 @@ def facts(srv, a, mode):
          "none (no file found)"],
         ["calibration fitted on", " @ ".join(str(fitted[k])[:12] if k == "revision" else str(fitted[k])
                                            for k in ("model", "revision") if fitted.get(k)) or None],
-        ["calibration warning", getattr(srv, "cal_mismatch", None) or getattr(srv, "cal_unvalidated", None)],
+        ["calibration warning", getattr(srv, "cal_mismatch", None) or getattr(srv, "cal_unvalidated", None)
+         or getattr(srv, "cal_foreign", None)],
         ["prepared start-up", None if prep is None else
          f"loaded ({prep['inductor']} compiled kernels)" if isinstance(prep.get("inductor"), int) else "loaded"],
         ["engine", f"{type(b).__name__} ({kind})" if kind else type(b).__name__],
@@ -169,6 +174,8 @@ def facts(srv, a, mode):
                      + " + CUDA graphs") if comp else "off"],
         ["attention", getattr(b, "attn", None)],
         ["compact rows", getattr(b, "compact_kernel", None)],
+        ["convolution", getattr(b, "conv_kernel", None)],
+        ["fla kernel configs", getattr(b, "fla_configs", None)],
         ["vLLM preset", getattr(b, "preset", None)],
         ["device", str(getattr(b, "dev", "")) or None],
         ["prompt format", getattr(srv, "fmt", None)],
@@ -305,6 +312,25 @@ def gpu(nvml, i, h):
             "sm_clock": _try(lambda: nvml.nvmlDeviceGetClockInfo(h, nvml.NVML_CLOCK_SM))}
 
 
+def with_page(app, html):
+    """app with GET /ui (html, a page next to this module) and its fonts in front of it, for basal-serve's UI and
+    basal-router's. The files are read once, here."""
+    from starlette.responses import Response
+    files = {"/ui": ((HERE / html).read_bytes(), "text/html; charset=utf-8", HEADERS)}
+    for name in FONTS:
+        kind = "font/woff2" if name.endswith(".woff2") else "text/plain; charset=utf-8"
+        files[f"/ui/fonts/{name}"] = ((HERE / "fonts" / name).read_bytes(), kind,
+                                      {"Cache-Control": "max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+    async def page(scope, receive, send):
+        f = files.get(scope["path"]) if scope["type"] == "http" and scope["method"] == "GET" else None
+        if f is None:
+            await app(scope, receive, send)
+            return
+        await Response(f[0], media_type=f[1], headers=f[2])(scope, receive, send)
+    return page
+
+
 class UI:
     """The state behind the page of one basal-serve process. Built when the server is ready (start-up work such as
     reading package versions is done here, not at a request); http_app takes its routes, main its page."""
@@ -313,8 +339,11 @@ class UI:
         from . import __version__
         self.srv, self.a, self.mode, self.version = srv, a, mode, __version__
         self.ring = deque(maxlen=RING)  # (end perf_counter, endpoint, status, seconds, questions, options[, id])
-        # --ui full: (id, parsed body (or its bytes when it was not JSON), answer bytes, ring row) of the last RECENT
+        # --ui full: (id, the body's bytes as sent (parsed when GET /ui/request/<id> reads it), answer bytes, ring row,
+        # the name of the API key that made it or None, bytes of body and answer as sent) of the last RECENT,
+        # FULL_BYTES of them at most
         self.bodies, self.ids = (deque(maxlen=RECENT), itertools.count(1)) if full else (None, None)
+        self.kept_bytes = 0
         self.wall0, self.perf0 = time.time(), time.perf_counter()
         self.started = started or self.wall0
         self.memo, self.memo_at = None, -math.inf
@@ -346,8 +375,17 @@ class UI:
             body, rid = getattr(request, "_json", None), next(ids)
             row = (t1, endpoint, response.status_code, t1 - t, *size(body), rid)
             ring.append(row)
-            bodies.append((rid, body if body is not None else getattr(request, "_body", None),
-                           getattr(response, "body", None), row))
+            key = (getattr(request, "scope", None) or {}).get("basal.api_key")  # (set by protect with --api-keys)
+            raw, answer = getattr(request, "_body", None), getattr(response, "body", None)
+            n = len(raw or b"") + len(answer or b"")
+            if len(bodies) == bodies.maxlen:
+                self.kept_bytes -= bodies[0][5]
+            # the bytes the budget counts, not the parsed body: that one is many times larger in memory (an array of
+            # empty objects: ~19x) and would hold several GB within the budget
+            bodies.append((rid, raw if raw is not None else body, answer, row, key.get("name") if key else None, n))
+            self.kept_bytes += n
+            while self.kept_bytes > FULL_BYTES and len(bodies) > 1:  # (a large body pushes the older ones out)
+                self.kept_bytes -= bodies.popleft()[5]
             return response
         out = recorded if bodies is None else recorded_full
         out.__name__ = f"recorded_{handler.__name__}"
@@ -363,50 +401,49 @@ class UI:
             return Response(self.state(counts), media_type="application/json", headers={"Cache-Control": "no-store"})
 
         async def one(request):
-            data = self.request_json(request.path_params["rid"])
+            data = self.request_json(request.path_params["rid"], request.scope.get("basal.api_key"))
+            if data is False:
+                return JSONResponse({"error": "this request was made with another API key (an admin key reads every "
+                                     "request)", "code": "FORBIDDEN"}, status_code=403)
             if data is None:
-                return JSONResponse({"error": f"not kept: --ui full keeps the last {RECENT} requests",
+                return JSONResponse({"error": f"not kept: --ui full keeps the last {RECENT} requests "
+                                              f"({FULL_BYTES // 2**20} MiB of bodies and answers at most)",
                                      "code": "NOT_FOUND"}, status_code=404)
             return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
         out = [Route(r.path, self.record(r.endpoint, r.path), methods=sorted(r.methods))
                if isinstance(r, Route) and r.path in DECISIONS else r for r in routes]
         return out + [Route("/ui/state", state)] + ([Route("/ui/request/{rid:int}", one)] if self.bodies is not None else [])
 
-    def request_json(self, rid):
+    def request_json(self, rid, key=None):
         """GET /ui/request/<id> (--ui full): the request's metadata, its body as parsed (a body that was not JSON as
-        text) and the answer it got (the bytes sent, as JSON), or None when it is no longer kept."""
+        text) and the answer it got (the bytes sent, as JSON), or None when it is no longer kept. key: the caller's API
+        key record (--api-keys; None without): False when it is neither the key that made the request nor an admin
+        key."""
         kept = next((b for b in self.bodies if b[0] == rid), None)
         if kept is None:
             return None
-        _, body, answer, row = kept
-        if isinstance(body, (bytes, bytearray)):
-            body = body.decode("utf-8", "replace")
+        _, body, answer, row, owner, _ = kept
+        if key is not None and not key.get("admin", False) and key.get("name") != owner:
+            return False
+        if isinstance(body, (bytes, bytearray)):  # (as sent: parsed here, as the route parsed it; else as text)
+            try:
+                body = json.loads(body)
+            except (ValueError, RecursionError):
+                body = body.decode("utf-8", "replace")
         meta = {"id": rid, "time": round(self.wall0 + row[0] - self.perf0, 3), "endpoint": row[1], "status": row[2],
                 "ms": _ms(row[3]), "questions": row[4], "options": row[5]}
         try:
             answer = answer if answer is not None and json.loads(answer) is not None else b"null"
         except ValueError:
             answer = json.dumps(answer.decode("utf-8", "replace")).encode()
-        return (json.dumps(meta)[:-1] + ', "request": ' + json.dumps(body, ensure_ascii=False) + ', "answer": ').encode() \
-            + answer + b"}"
+        # (a lone surrogate the request held, refused with 422, is written as its \u escape: it is no UTF-8)
+        return (json.dumps(meta)[:-1] + ', "request": ' + json.dumps(body, ensure_ascii=False) + ', "answer": ').encode(
+            "utf-8", "backslashreplace") + answer + b"}"
 
     def page(self, app):
         """app with GET /ui (the page) and its fonts in front of it, open (the page asks for the key when GET
-        /ui/state needs one). The files are read once, here."""
-        from starlette.responses import Response
-        files = {"/ui": ((HERE / "ui.html").read_bytes(), "text/html; charset=utf-8", HEADERS)}
-        for name in FONTS:
-            kind = "font/woff2" if name.endswith(".woff2") else "text/plain; charset=utf-8"
-            files[f"/ui/fonts/{name}"] = ((HERE / "fonts" / name).read_bytes(), kind,
-                                          {"Cache-Control": "max-age=86400", "X-Content-Type-Options": "nosniff"})
-
-        async def with_page(scope, receive, send):
-            f = files.get(scope["path"]) if scope["type"] == "http" and scope["method"] == "GET" else None
-            if f is None:
-                await app(scope, receive, send)
-                return
-            await Response(f[0], media_type=f[1], headers=f[2])(scope, receive, send)
-        return with_page
+        /ui/state needs one)."""
+        return with_page(app, "ui.html")
 
     def fold(self, rows):
         """Requests answered since the last read (rows: the ring's rows, oldest first) into the totals since start,

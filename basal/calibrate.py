@@ -15,10 +15,12 @@ Input (JSONL): one /v1/systemone request per line, every question with its corre
                  "late": {"type": "noul", "instructions": "...", "gold": "yes"},
                  "urg":  {"type": "score", "instructions": "...", "criteria": ["low", "mid", "high"], "gold": 2}}}
   gold    choice: an option key or its description; noul: "yes" / "no" (true / false); score: the level index
-          (0 = first level), key or text; act: an outcome, as for choice (yes / no for true / false outcomes);
+          (0 = first level; an integer is always the index), key or text; act: an outcome, as for choice (yes / no for true / false outcomes);
           multi: the list of labels that apply (keys or descriptions; [] = none)
   group   optional, on the line or on a question: decisions of one group (twins, duplicates, one customer) stay on
-          the same side of the FIT / CERT split; default: one group per line (its questions share the state)
+          the same side of the FIT / CERT split; default: one group per line (its questions share the state). When the
+          errors of a group's decisions go together (claims or fields of one document), the bound counts them as
+          fewer independent decisions (design effect 1 + (m - 1) ICC)
   family  optional, on the line or on a question: the task family of the leave-one-family-out ECE gate (default: the
           question name)
   id      optional, used in messages.
@@ -43,9 +45,13 @@ Method (the one the shipped files were fitted with):
   * prompt-format-2 models (basal.json "prompt": 2): the file is calibration file 2 ("prompt": 2), and choice questions
     also get a temperature per option-count bucket (2-10, 11-26, 27-255) fitted the same way where FIT has at least
     --min-per-type decisions in the bucket (otherwise the shipped bucket temperature, else the type temperature);
-  * for each target error r, the threshold is the lowest confidence whose accepted FIT decisions (at least 50; equal
-    confidences accepted together) have a one-sided 95% Clopper-Pearson upper bound <= r; CERT reports its coverage,
-    error and bound. The threshold is fitted per type (thresholds[r].per_type[type], on the type's own decisions), and
+  * for each target error r, the threshold comes from a fixed-sequence test on FIT: the confidence levels (equal
+    confidences accepted together) are tested from the most confident down, each with the one-sided 95%
+    Clopper-Pearson upper bound of its accepted decisions <= r, and the scan stops at the first level that fails; the
+    threshold is the last level that passed (none when the first fails). The first level tested is set by the counts
+    alone: the first that accepts enough decisions to meet the bound with one error (93 at 5%, 473 at 1%) when the
+    type has at least twice that many FIT decisions, else without an error (59 / 299; at least 50). CERT reports its coverage, error and bound, and a threshold CERT refutes (its
+    one-sided 95% lower bound of the error above r) is withdrawn. The threshold is fitted per type (thresholds[r].per_type[type], on the type's own decisions), and
     once pooled over all types (thresholds[r].confidence, informational: basal-serve never applies it). A type
     without a certified threshold of its own ("confidence": null, or no entry) has every automatic action of act and
     tool with that max_error deferred ("no certified threshold for this type at this max_error"). A few hundred
@@ -73,8 +79,19 @@ Method (the one the shipped files were fitted with):
     "task_gates"). The task thresholds a shipped file holds are kept only when the temperatures are (no decision
     questions in the input); otherwise a task without labelled questions has none and its answers report
     automated: null.
-  * fitted_on names the model (and its Hugging Face revision): basal-serve warns when a --calibration file was fitted
-    on another model or revision, and refuses it with --strict-calibration.
+  * --keep-shipped noul (a list of choice / noul / score; an act question counts as its base type): those types keep the compared
+    file's temperature (and for choice its option-count bucket temperatures) together with its per-type threshold of
+    every target, since a shipped threshold is certified only with the shipped temperature. For a type the labels do
+    not certify at a max_error the compared file did (the warning names it), this keeps automating it as the shipped
+    file did instead of deferring it. The report shows how the kept thresholds do on this file's FIT and CERT split
+    ("kept": "shipped" in the file, fitted_on.kept_shipped lists the types and kept_shipped_from names the file).
+    A kept threshold your FIT and CERT decisions refute is withdrawn; a pooled-only threshold (a file without per-type
+    ones) and a file of another engine are refused; the other types are fitted as usual;
+  * fitted_on names the model (and its Hugging Face revision, and model_files: the identity of the snapshot's files
+    but its card; model_content: the identity of the folder's files by their content, which matches a local folder):
+    basal-serve keeps a --calibration file fitted on another model, or on a revision with other model files, for its
+    temperatures only (its thresholds are not applied, the answers are marked unvalidated) with a warning, and refuses
+    it with --strict-calibration. A revision that changes only the card keeps the file.
 """
 import argparse
 import asyncio
@@ -82,6 +99,7 @@ import datetime
 import hashlib
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -91,13 +109,17 @@ import torch
 
 from . import __version__
 from . import tasks as task_types
+from .cli import add_api_key, headers, positive, refused
 from .engine import resolve
+from .jsonl import read_lines
 from .prompt import max_options, model_format, model_layout
-from .server import (MODES, Server, _text, add_engine_args, answer_set, calibration_file, calibration_name,
-                     calibration_orders, certified, default_mode, load_calibration, model_identity, refuse_lean_flex,
-                     temper, temperature, to_items)
+from .server import (MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
+                     calibration_file, calibration_name, certified, check_calibration, default_mode, identity_mismatch,
+                     load_calibration, model_content_id, model_files_id, model_identity, refuse_lean_flex, temper, temperature, to_items,
+                     validate_baseline)
 from .sets import label_set_id
 from .sets import select as select_set
+from .textio import read_text
 
 PRIMS = ("choice", "noul", "score")
 BUCKETS = (("2-10", 2, 10), ("11-26", 11, 26), ("27-255", 27, 255))  # option-count buckets of calibration file 2
@@ -113,6 +135,7 @@ POOLED_NOTE = ("informational: \"confidence\" here is one threshold pooled over 
 YES, NO = {"yes", "true", "tak"}, {"no", "false", "nie"}
 TASKS = ("classify", "verify", "extract")  # the tasks with an `automated` flag (compress has none)
 VERDICTS = ("supported", "contradicted", "not_stated")
+KEPT_SOURCE = "shipped (--keep-shipped, with its thresholds)"
 # what a file with task questions only does not take over from the file it keeps (written anew, or merged)
 KEPT_OUT = ("fitted_on", "certified_on", "baseline", "engine", "task_thresholds", "task_gates", "decision_calibration")
 # mean leave-one-family-out ECE of basal-1.5 (4.5B) per type on our calibration split (--reference basal-1.5)
@@ -136,10 +159,13 @@ def gold_index(q, item):
             return 0 if s in YES else 1
         raise ValueError(f'gold must be "yes" or "no" (or true / false), got {g!r}')
     crit = q.get("criteria") or q.get("levels") or []
-    if isinstance(g, int) and not isinstance(g, bool) and item["type"] == "score" and isinstance(crit, list):
-        if 0 <= g < len(keys):
-            return g
-        raise ValueError(f"gold level {g} is out of range 0..{len(keys) - 1}")
+    if isinstance(g, int) and not isinstance(g, bool) and item["type"] == "score":  # an integer is the level index
+        if not 0 <= g < len(keys):
+            raise ValueError(f"gold level {g} is out of range 0..{len(keys) - 1}")
+        if str(g) in keys and keys.index(str(g)) != g:
+            raise ValueError(f"gold {g} is ambiguous: level index {g} is key {keys[g]!r}, while key {str(g)!r} is "
+                             f"level {keys.index(str(g))}; give the key as a string")
+        return g
     if not isinstance(g, (dict, list)) and str(g) in keys:
         return keys.index(str(g))
     texts = list(crit.values()) if isinstance(crit, dict) else list(crit)
@@ -182,24 +208,27 @@ def simple(rec):
     return dict(body, **{k: rec[k] for k in ("id", "group", "family") if k in rec})
 
 
-def _at(obj, path):
-    """(found, value) at a dotted field path of a nested gold object."""
-    for k in path.split("."):
+def _at(obj, keys):
+    """(found, value) at a field of a nested gold object: its property names from the root (tasks.field_keys)."""
+    for k in keys:
         if not isinstance(obj, dict) or k not in obj:
             return False, None
         obj = obj[k]
     return True, obj
 
 
-def field_gold(path, kind, spec, v):
-    """The gold of an extract field -> the value basal-serve would return for it (None = not stated)."""
+def field_gold(path, kind, spec, v, lang=None):
+    """The gold of an extract field -> the value basal-serve would return for it (None = not stated); a number given as
+    text is read as basal-serve reads it in the question's language."""
     if v is None:
         return None
     if kind == "enum":
         vals = [c for c, _ in task_types._consts(spec)]
-        hit = [c for c in vals if c == v or str(c) == str(v)]
+        hit = [c for c in vals if type(c) is type(v) and c == v] or [c for c in vals if str(c) == str(v)]
         if not hit:
             raise ValueError(f"field {path!r}: gold {v!r} is not one of its values {vals[:10]}")
+        if len(hit) > 1:
+            raise ValueError(f"field {path!r}: gold {v!r} matches several values {hit[:10]}; give it with its JSON type")
         return hit[0]
     if kind == "boolean":
         s = str(v).strip().lower()
@@ -207,7 +236,7 @@ def field_gold(path, kind, spec, v):
             return s in YES
         raise ValueError(f"field {path!r}: gold {v!r} is not true / false")
     if kind in ("number", "integer"):
-        x = v if isinstance(v, (int, float)) and not isinstance(v, bool) else task_types.parse_number(str(v))
+        x = v if isinstance(v, (int, float)) and not isinstance(v, bool) else task_types.parse_number(str(v), lang=lang)
         if x is None:
             raise ValueError(f"field {path!r}: gold {v!r} is not a number")
         return x
@@ -221,20 +250,26 @@ def field_correct(kind, value, gold):
     if value is None or gold is None:
         return value is None and gold is None
     if kind in ("number", "integer"):
-        return abs(float(value) - float(gold)) <= 1e-9 * max(1.0, abs(float(gold)))
+        if isinstance(value, int) and isinstance(gold, int):  # exact, also beyond a float's 53 bits
+            return value == gold
+        try:
+            return abs(float(value) - float(gold)) <= 1e-9 * max(1.0, abs(float(gold)))
+        except OverflowError:  # an integer beyond a float's range against a fraction
+            return False
     if kind == "string":
         norm = lambda s: " ".join(str(s).split()).casefold()
         return norm(value) == norm(gold)
-    return value == gold
+    return type(value) is type(gold) and value == gold  # enum 1 is not true, nor "1"
 
 
-def task_units(name, q, gold, state):
+def task_units(name, q, gold, state, lang=None):
     """A labelled task question -> its labelled decisions [(part, gold)]: classify one (part None), verify one per
     labelled claim, extract one per labelled field. The question must expand as basal-serve expands it."""
     t = q["type"]
     if t == "compress":
         raise ValueError("compress has no automated flag, so there is nothing to certify: leave it out")
-    task_types.expand({"state": state, "questions": {name: q}})  # the errors basal-serve would give
+    _, plans = task_types.expand({"state": state, "questions": {name: q}, **({"lang": lang} if lang else {})})
+    lang = plans[name].get("lang")  # the errors basal-serve would give, and the language it reads numbers in
     if t == "classify":
         if q.get("multi_label"):
             raise ValueError("multi-label classify has no automated flag (it reports set_confidence): ask it "
@@ -273,13 +308,25 @@ def task_units(name, q, gold, state):
         raise ValueError("gold of extract: the field values nested as in the schema (null = not stated; a field left "
                          "out is not labelled)")
     out = []
+    keys = task_types.field_keys(q.get("schema") or {})
     for path, kind, spec in task_types.leaves(q.get("schema") or {}):
-        found, v = _at(gold, path)
+        found, v = _at(gold, keys[path])
         if found and kind != "enum_list":  # a label set has no certified threshold
-            out.append((path, (kind, field_gold(path, kind, spec, v))))
+            out.append((path, (kind, field_gold(path, kind, spec, v, lang))))
     if not out:
         raise ValueError("gold labels no field (enum, boolean, string, number or integer) of the schema")
     return out
+
+
+# a labelled question is asked whatever the answers of the others: its gold is its answer (and a condition can name a
+# question of the other request, decisions or tasks)
+CONDITIONAL = ("ask_if", "depends_on")
+
+
+def group_of(q, rec, n):
+    """The split group of a labelled question: its own "group", else the line's "group", else the line's "id", else the
+    line number; null counts as not given (not one group "None" for every such line)."""
+    return str(next((x for x in (q.get("group"), rec.get("group"), rec.get("id")) if x is not None), n))
 
 
 def load(path):
@@ -293,7 +340,7 @@ def read(path):
     """Labelled JSONL -> (decision requests, decisions, task requests, labelled task decisions). Raises InputError
     listing every problem with its line."""
     errors, bodies, decisions, task_bodies, units = [], [], [], [], []
-    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    for n, line in enumerate(read_lines(path), 1):
         if not line.strip():
             continue
         try:
@@ -327,14 +374,14 @@ def read(path):
                 if "gold" not in q:
                     errors.append(f'{at}: no "gold" answer')
                     continue
-                clean = {k: v for k, v in q.items() if k not in ("gold", "group", "family")}
+                clean = {k: v for k, v in q.items() if k not in ("gold", "group", "family") + CONDITIONAL}
                 try:
-                    labelled = task_units(name, clean, q["gold"], rec["state"])
+                    labelled = task_units(name, clean, q["gold"], rec["state"], rec.get("lang"))
                 except (ValueError, KeyError, TypeError) as e:
                     errors.append(f"{at}: {str(e).removeprefix(f'question {name!r}: ')}")
                     continue
                 task_body["questions"][name] = clean
-                group = str(q.get("group", rec.get("group", rec.get("id", n))))
+                group = group_of(q, rec, n)
                 units += [dict(line=n, req=len(task_bodies), name=name, task=t, part=part, gold=g, group=group)
                           for part, g in labelled]
                 continue
@@ -350,7 +397,7 @@ def read(path):
                 errors.append(f'{at}: no "gold" answer')
                 continue
             clean = {k: v for k, v in q.items()
-                     if k not in ("gold", "group", "family", "evidence", "fallback_threshold")}
+                     if k not in ("gold", "group", "family", "evidence", "fallback_threshold") + CONDITIONAL}
             try:
                 item = to_items(rec["state"], {name: clean}, max_options(2))[0]  # the model's limit: when served
                 gold = gold_set(q, item) if t == "multi" else gold_index(q, item)
@@ -358,10 +405,9 @@ def read(path):
                 errors.append(f"{at}: {str(e).removeprefix(f'question {name!r}: ')}")
                 continue
             body["questions"][name] = clean
-            group = q.get("group", rec.get("group", rec.get("id", n)))
             d = dict(line=n, req=len(bodies), name=name, prim=item.get("base", t), gold=gold,
-                     keys=[str(k) for k in item["keys"]], group=str(group),
-                     family=str(q.get("family", rec.get("family", name))))
+                     keys=[str(k) for k in item["keys"]], group=group_of(q, rec, n),
+                     family=str(next((x for x in (q.get("family"), rec.get("family")) if x is not None), name)))
             if t == "multi":
                 d.update(prim="multi", set=dict(
                     id=label_set_id(item["keys"], item["labels"], item["fallback"]), objective=item["objective"],
@@ -424,9 +470,9 @@ async def two_passes(srv, bodies, task_bodies, concurrency, settle):
         worker.cancel()
 
 
-async def over_http(endpoint, bodies, concurrency):
+async def over_http(endpoint, bodies, concurrency, api_key=None):
     import httpx
-    async with httpx.AsyncClient(timeout=600) as c:
+    async with httpx.AsyncClient(timeout=600, headers=headers(api_key)) as c:
         async def decide(b):
             r = await c.post(endpoint, json=b)
             if r.status_code != 200:
@@ -461,8 +507,12 @@ def raw_rows(decisions, responses):
         if isinstance(r, Exception):
             failed[d["req"]] = f"line {d['line']}: {r}"
             continue
-        p = r["answers"][d["name"]]["probabilities"]
-        rows.append(dict(d, p=[float(p[k]) for k in d["keys"]]))
+        a = (r.get("answers") or {}).get(d["name"])
+        if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
+            failed[(d["req"], d["name"])] = f"line {d['line']}, question {d['name']!r}: no answer"
+            continue
+        p = a["probabilities"]
+        rows.append(dict(d, p=[float(p[k]) if isinstance(p.get(k), (int, float)) else math.nan for k in d["keys"]]))
     return rows, list(failed.values())
 
 
@@ -499,16 +549,37 @@ def buckets_cover(buckets, prim="choice", lo=2, hi=255):
     return seen >= set(range(lo, hi + 1))
 
 
+class Tempered:
+    """The probabilities of rows as basal-serve returns them with one set of temperatures (same float32 maths, one row
+    at a time): temps per type, buckets {type: {"lo-hi": T}} (calibration file 2) before them. Each row is tempered
+    once: fit() asks for the same rows at every target, per type and in every report."""
+
+    def __init__(self, temps, buckets=None):
+        self.cal, self.memo = dict(temperature_per_prim=temps or {}, temperature_per_bucket=buckets or {}), {}
+
+    def p(self, rows):
+        out = []
+        for r in rows:
+            hit = self.memo.get(id(r))
+            if hit is None:  # the row is kept with its result, so its id is not reused while the cache lives
+                hit = self.memo[id(r)] = (r, temper(torch.tensor(r["p"]),
+                                                    temperature(self.cal, r["prim"], len(r["p"]))).tolist())
+            out.append(hit[1])
+        return out
+
+    def cs(self, rows):
+        """(confidence, correct) of every row as served."""
+        return [(float(max(p)), int(np.argmax(p)) == r["gold"]) for r, p in zip(rows, self.p(rows))]
+
+
 def served_p(rows, temps, buckets=None):
-    """The probabilities of every row as basal-serve returns them with these temperatures (same float32 maths):
-    temps per type, buckets {type: {"lo-hi": T}} (calibration file 2) before them."""
-    cal = dict(temperature_per_prim=temps, temperature_per_bucket=buckets or {})
-    return [temper(torch.tensor(r["p"]), temperature(cal, r["prim"], len(r["p"]))).tolist() for r in rows]
+    """The probabilities of every row as basal-serve returns them with these temperatures (Tempered)."""
+    return Tempered(temps, buckets).p(rows)
 
 
 def served(rows, temps, buckets=None):
     """(confidence, correct) of every row as basal-serve returns it with these temperatures."""
-    return [(float(max(p)), int(np.argmax(p)) == r["gold"]) for r, p in zip(rows, served_p(rows, temps, buckets))]
+    return Tempered(temps, buckets).cs(rows)
 
 
 def ece(cs, bins=10):
@@ -524,16 +595,23 @@ def ece(cs, bins=10):
     return float(e)
 
 
-_LGAMMA = [0.0]
+_LF = np.zeros(1)  # _LF[i] = log(i!), grown on demand
+
+
+def log_factorials(n):
+    """log(i!) for i = 0..n at least: one table grown by doubling (a slice of it costs nothing, where a list turned
+    into an array on every bound cost O(n) and made a threshold scan over n decisions O(n^2))."""
+    global _LF
+    if len(_LF) <= n:
+        _LF = np.array([math.lgamma(i + 1) for i in range(max(n + 1, 2 * len(_LF)))])
+    return _LF
 
 
 def cp_upper(e, n, alpha=ALPHA):
     """One-sided Clopper-Pearson upper bound of a binomial error rate (bisection on the binomial CDF, in log space)."""
     if n == 0:
         return 1.0
-    while len(_LGAMMA) <= n + 1:
-        _LGAMMA.append(math.lgamma(len(_LGAMMA) + 1))  # _LGAMMA[i] = log(i!)
-    lf = np.array(_LGAMMA[: n + 1])
+    lf = log_factorials(n)
     i = np.arange(e + 1)
     comb = lf[n] - lf[i] - lf[n - i]
 
@@ -563,17 +641,123 @@ def levels(cs):
     return out
 
 
-def threshold(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED):
-    """Most permissive confidence whose accepted decisions have an upper bound <= risk, scanned from the most confident
-    level down and stopped at the first level that fails after one passed (fixed sequence, as for the shipped files)."""
-    thr = None
-    for c, n, e in levels(cs):
-        if n < min_n:
-            continue
-        if e / n <= risk and cp_upper(e, n, alpha) <= risk:
-            thr = c
-        elif thr is not None:
+def icc(cs, groups):
+    """The intraclass correlation of the errors of decisions (confidence, correct) within their groups (one-way ANOVA
+    estimator, clipped to [0, 1]): 0 when no group holds two decisions or there is no error to share. When one claim
+    or field of a document is wrong the others are likelier wrong too; the bound then counts fewer independent
+    decisions (design_effect)."""
+    by = defaultdict(list)
+    for (_, ok), g in zip(cs, groups):
+        by[g].append(0.0 if ok else 1.0)
+    N, k = len(cs), len(by)
+    if N == k or k < 2:
+        return 0.0
+    y = sum(sum(v) for v in by.values()) / N
+    ssb = sum(len(v) * (sum(v) / len(v) - y) ** 2 for v in by.values())
+    ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in by.values())
+    msb, msw = ssb / (k - 1), ssw / (N - k)
+    n0 = (N - sum(len(v) ** 2 for v in by.values()) / N) / (k - 1)
+    den = msb + (n0 - 1) * msw
+    return min(1.0, max(0.0, (msb - msw) / den)) if den > 0 else 0.0
+
+
+def design_effect(cs, groups):
+    """(rho, deff) of decisions in groups: rho = icc, deff = 1 + (m - 1) rho with m = the sum of the squared group
+    sizes over the decisions (Kish; the mean group size a decision is in). Every accepted set is discounted by the
+    deff of all the decisions: as if a group's decisions were always accepted together, which overstates it for the
+    most confident levels (where a group has few accepted decisions) and keeps the bound on the safe side when rho is
+    underestimated (rare errors). One decision per group, or rho 0: deff 1."""
+    rho = icc(cs, groups)
+    return rho, design_effect_of(groups, rho)
+
+
+def design_effect_of(groups, rho):
+    """deff of decisions in these groups at a given rho (CERT's group sizes with FIT's rho)."""
+    if not rho or not groups:
+        return 1.0
+    size = defaultdict(int)
+    for g in groups:
+        size[g] += 1
+    return 1 + (sum(v * v for v in size.values()) / len(groups) - 1) * rho
+
+
+def effective(n, e, deff=1.0):
+    """n decisions with e errors -> (n, e) as independent decisions: both divided by deff, n rounded down, e up."""
+    if deff <= 1:
+        return n, e
+    return math.floor(n / deff + 1e-9), math.ceil(e / deff - 1e-9)
+
+
+def within(e, n, risk, alpha=ALPHA):
+    """Whether the one-sided Clopper-Pearson upper bound of e errors in n is at most risk: P(X <= e) <= alpha for
+    X ~ Binomial(n, risk) (the bound is the p where that probability is alpha, and it falls as p grows), one binomial
+    tail instead of a bisection."""
+    if n == 0 or e / n > risk:
+        return False
+    lf = log_factorials(n)
+    i = np.arange(e + 1)
+    t = lf[n] - lf[i] - lf[n - i] + i * math.log(risk) + (n - i) * math.log1p(-risk)
+    m = t.max()
+    return math.exp(m) * float(np.exp(t - m).sum()) <= alpha
+
+
+def refutes(e, n, risk, alpha=ALPHA):
+    """Whether e errors among n accepted CERT decisions refute a threshold certified at `risk`: P(X >= e) <= alpha for
+    X ~ Binomial(n, risk), i.e. the one-sided 95% lower bound of their error is above risk. CERT took no part in the
+    fit, so a threshold whose error is at most risk is refuted at most alpha of the time; too few CERT decisions to
+    confirm it (cert_note) is not a refutation."""
+    if n == 0 or e <= risk * n:
+        return False
+    lf = log_factorials(n)
+    i = np.arange(e)
+    t = lf[n] - lf[i] - lf[n - i] + i * math.log(risk) + (n - i) * math.log1p(-risk)
+    m = t.max()
+    return 1.0 - math.exp(m) * float(np.exp(t - m).sum()) <= alpha
+
+
+def withdrawn(entry, risk, deff=1.0):
+    """A per-type or task entry (certified on FIT, measured on CERT) -> the entry, or with its confidence withdrawn
+    (null: basal-serve defers) when CERT refutes it (its decisions counted as the independent ones they are worth, the
+    errors rounded down)."""
+    n = entry.get("cert_accepted") or 0
+    e = round((entry.get("cert_error") or 0.0) * n)
+    n_i, e_i = (n, e) if deff <= 1 else (math.ceil(n / deff - 1e-9), math.floor(e / deff + 1e-9))
+    if entry.get("confidence") is None or not refutes(e_i, n_i, risk):
+        return entry
+    return dict(entry, confidence=None, refuted=entry["confidence"],
+                reason=f"certified on FIT at {entry['confidence']:.4f}, but CERT refutes it: {e} error"
+                       f"{'' if e == 1 else 's'} in {n} accepted, a one-sided 95% lower bound above {risk:g}")
+
+
+def start_level(lv, risk, alpha=ALPHA, min_n=MIN_ACCEPTED):
+    """The first level the fixed sequence tests, of levels lv (levels()): the most confident one that accepts enough
+    decisions to meet the bound with one error (93 at 5%, 473 at 1%) when there are at least twice that many decisions,
+    else enough to meet it without an error (59 / 299; fewer cannot meet it at all). One error allowed at the start
+    keeps a single error among the very top decisions from ending the test, where the data can afford it. The start
+    depends on the counts only, never on which decisions are correct -> its index, None when no level accepts that
+    many."""
+    need = accepted_needed(risk, 1, alpha, min_n)
+    if not lv or lv[-1][1] < 2 * need:
+        need = accepted_needed(risk, 0, alpha, min_n)
+    return next((k for k, (_, n, _) in enumerate(lv) if n >= need), None)
+
+
+def threshold(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0):
+    """The certified threshold of a fixed-sequence test: the levels are tested from the most confident down, starting
+    at start_level (set by the counts alone, before any outcome is read), each at the one-sided bound <= risk, and the
+    scan stops at the first level that fails; the threshold is the last level that passed, None when the first one
+    fails. Testing in a fixed order and stopping at the first failure keeps the chance of certifying a threshold whose
+    accepted decisions are above `risk` at <= alpha; scanning on past failures until one level passes does not. A
+    level that adds no error to a passing one passes too (more decisions, the same errors: a lower bound), so the
+    bound is computed only where errors are added. deff (design_effect, > 1 when errors go together within groups)
+    counts every level's decisions and errors as fewer independent ones."""
+    lv = [(c, *effective(n, e, deff)) for c, n, e in levels(cs)]
+    k = start_level(lv, risk, alpha, min_n)
+    thr, passed = None, None  # passed: the errors of the last level that passed
+    for c, n, e in (lv[k:] if k is not None else ()):
+        if e != passed and not within(e, n, risk, alpha):
             break
+        thr, passed = c, e
     return thr
 
 
@@ -620,21 +804,25 @@ def sample_size(decisions, units, targets):
 def cert_note(name, risk, x):
     """A written threshold (entry x: confidence, cert_accepted, cert_error, cert_upper95) that CERT does not confirm:
     its observed error is above the target, or too few accepted CERT decisions bring the upper bound below it. The
-    threshold is certified on FIT and stays; None when CERT confirms it."""
+    threshold is certified on FIT (a --keep-shipped one on the compared file's data) and stays; None when CERT confirms
+    it."""
     if x.get("confidence") is None:
         return None
+    where = "certified on FIT"
+    if x.get("kept"):  # --keep-shipped: certified where the compared file was fitted, measured here
+        name, where = f"{name} (kept shipped threshold)", "certified on the compared file's data"
     n = x.get("cert_accepted") or 0
     e = round((x.get("cert_error") or 0.0) * n)
     errs, need = f"{e} error{'' if e == 1 else 's'}", accepted_needed(risk)
     if n == 0:
-        return (f"{name} at max_error {risk:g}: certified on FIT; CERT accepts no decision at this threshold, so it "
+        return (f"{name} at max_error {risk:g}: {where}; CERT accepts no decision at this threshold, so it "
                 f"cannot confirm it (0 errors would need >= {need} accepted CERT decisions)")
     if e / n > risk:
-        return (f"{name} at max_error {risk:g}: certified on FIT, but CERT has {n} accepted, {errs} "
+        return (f"{name} at max_error {risk:g}: {where}, but CERT has {n} accepted, {errs} "
                 f"({pct(e / n)}), above the target: the threshold does not hold on CERT; label more data before "
                 "relying on it")
     if x.get("cert_upper95") is not None and x["cert_upper95"] > risk:
-        return (f"{name} at max_error {risk:g}: certified on FIT; CERT has {n} accepted, {errs}, upper bound "
+        return (f"{name} at max_error {risk:g}: {where}; CERT has {n} accepted, {errs}, upper bound "
                 f"{100 * x['cert_upper95']:.2f}% > {100 * risk:g}%, too few to confirm on CERT (0 errors would need "
                 f">= {need} accepted CERT decisions)")
     return None
@@ -652,20 +840,60 @@ def cert_notes(report, task_report, targets):
     return [x for x in out if x]
 
 
-def no_threshold_reason(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED):
+def no_threshold_reason(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0):
     need = accepted_needed(risk, 0, alpha, min_n)  # accepted decisions without an error
-    if len(cs) < need:
-        return f"a {risk:g} bound needs at least {need} accepted FIT decisions without an error; FIT has {len(cs)}"
-    best = min(((cp_upper(e, n, alpha), n) for _, n, e in levels(cs) if n >= min_n), default=None)
-    return (f"no confidence level on FIT meets the bound (lowest upper bound {best[0]:.3f}, "
-            f"at {best[1] / len(cs):.0%} coverage)") if best else "no confidence level on FIT accepts enough decisions"
+    worth = "" if deff <= 1 else f" (worth {deff:.2f} times fewer independent ones: errors go together within groups)"
+    if effective(len(cs), 0, deff)[0] < need:
+        return (f"a {risk:g} bound needs at least {need} accepted FIT decisions without an error; FIT has {len(cs)}"
+                + worth)
+    lv = [(c, *effective(n, e, deff)) for c, n, e in levels(cs)]
+    c, n, e = lv[start_level(lv, risk, alpha, min_n)]
+    what = f"the top {n} FIT decisions" if deff <= 1 else f"FIT decisions worth {n} independent ones"
+    return (f"the first level tested (confidence {c:.4f}, {what}, {e} error{'' if e == 1 else 's'}) does not meet the "
+            f"bound (upper bound {cp_upper(e, n, alpha):.3f}), and the fixed sequence stops there")
 
 
-def gate(cs, thr):
+def gate(cs, thr, deff=1.0):
+    """Coverage, error and upper bound of the decisions a threshold accepts (the bound on as many independent ones as
+    they are worth: effective)."""
     acc = [ok for c, ok in cs if thr is not None and c >= thr]
     e = len(acc) - sum(acc)
+    n_i, e_i = effective(len(acc), e, deff)
     return dict(coverage=len(acc) / len(cs) if cs else None, accepted=len(acc), errors=e,
-                error=e / len(acc) if acc else None, upper95=cp_upper(e, len(acc)) if acc else None)
+                error=e / len(acc) if acc else None, upper95=cp_upper(e_i, n_i) if acc else None)
+
+
+def certify(cf, cc, risk, deff=1.0, deff_c=1.0, veto=True, method=False):
+    """The one entry builder of a certified threshold (pooled, per type, per task): the fixed-sequence threshold of
+    the FIT decisions cf at target `risk`, with its FIT and CERT (cc) coverage, error and bound; withdrawn when CERT
+    refutes it (`veto`; the informational pooled entry is never withdrawn); deff / deff_c: the design effects of FIT
+    and CERT -> (entry, CERT gate at the threshold)."""
+    head = dict(method=METHOD) if method else {}
+    thr = threshold(cf, risk, deff=deff) if cf else None
+    g_cert = gate(cc, thr, deff_c)
+    if thr is None:
+        return dict(confidence=None, **head, reason=no_threshold_reason(cf, risk, deff=deff) if cf else
+                    "no FIT decisions"), g_cert
+    g_fit = gate(cf, thr, deff)
+    entry = dict(confidence=thr, **head, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"],
+                 fit_upper95=g_fit["upper95"], cert_coverage=g_cert["coverage"], cert_error=g_cert["error"],
+                 cert_upper95=g_cert["upper95"], cert_accepted=g_cert["accepted"])
+    return (withdrawn(entry, risk, deff_c) if veto else entry), g_cert
+
+
+def floor(entries):
+    """The one floor of certified entries {target: entry} (in place): a confidence certified at a target error is
+    certified at every looser target too (its bound is below both), so a looser target never keeps a stricter
+    threshold than a tighter one: the fixed sequence stops at its first failing level, and at a loose target it starts
+    on a small top level and can stop on a few errors below it (5% at 0.9999 against 1% at 0.9587). The looser entry
+    becomes the tighter one, marked "floored_from" -> the targets whose entries changed."""
+    changed, ks = set(), sorted(entries, key=float)
+    for lo, hi in zip(ks, ks[1:]):
+        a, b = entries[lo], entries[hi]
+        if a.get("confidence") is not None and (b.get("confidence") is None or b["confidence"] > a["confidence"]):
+            entries[hi] = dict(a, floored_from=lo)
+            changed.add(hi)
+    return changed
 
 
 def blend(T_fit, T_old, n, min_per_type):
@@ -675,11 +903,12 @@ def blend(T_fit, T_old, n, min_per_type):
     return float(math.exp(w * math.log(T_fit) + (1 - w) * math.log(T_old))), w
 
 
-def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND):
+def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=()):
     """Temperatures per type (and per choice bucket for format 2) fitted on FIT rows where there are enough decisions,
-    blended with the shipped ones from min_blend decisions (0: never), else the shipped ones -> (temps, source,
-    buckets, bucket source)."""
+    blended with the shipped ones from min_blend decisions (0: never), else the shipped ones; the types in `keep`
+    (--keep-shipped) take the shipped ones as they are -> (temps, source, buckets, bucket source)."""
     temps, source = {}, {}
+    min_per_type = max(1, min_per_type)  # 0 would fit a type that has no decision at all (max() of nothing)
     for t in PRIMS:
         rs = [r for r in fit_rows if r["prim"] == t]
         if len(rs) >= min_per_type:
@@ -709,11 +938,19 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
                 bsource[name] = f"shipped ({len(rs)} FIT decisions < {min_per_type})"
             else:
                 bsource[name] = f"type temperature ({len(rs)} FIT decisions < {min_per_type})"
+    for t in keep:  # with its thresholds: a shipped threshold is certified with the shipped temperature only
+        temps[t], source[t] = shipped_T[t], KEPT_SOURCE
+        if fmt == 2 and t == "choice":
+            buckets.pop("choice", None)
+            if shipped_B.get("choice"):
+                buckets["choice"] = dict(shipped_B["choice"])
+            for name, _, _ in BUCKETS:
+                bsource[name] = KEPT_SOURCE if name in (shipped_B.get("choice") or {}) else "type temperature (kept)"
     return temps, source, buckets, bsource
 
 
 def lofo(fit_rows, cert_rows, shipped_T, shipped_B, min_per_type, fmt, min_family=30, reference=None, draws=50, seed=0,
-         min_blend=MIN_BLEND):
+         min_blend=MIN_BLEND, keep=()):
     """Leave-one-family-out ECE per type: for every family the temperatures are fitted on the FIT decisions of the
     other families and applied to its CERT decisions. mean / max over the families with >= min_family CERT decisions of
     the type, mean_floor (the mean a perfectly calibrated predictor with the same confidences would show, `draws`
@@ -730,7 +967,7 @@ def lofo(fit_rows, cert_rows, shipped_T, shipped_B, min_per_type, fmt, min_famil
         if not held:
             continue
         temps, _, buckets, _ = fit_temps([r for r in fit_rows if fam(r) != f], shipped_T, shipped_B,
-                                         min_per_type, fmt, min_blend)
+                                         min_per_type, fmt, min_blend, keep)
         for t in types:
             cs = served([r for r in held if r["prim"] == t], temps, buckets)
             pooled[t] += cs
@@ -784,8 +1021,8 @@ def fit_fallback(sets, T, min_per_set=30):
         cert_p = [(r, set_probs(r, T)) for r in rs if is_cert(r["group"])]
         e = dict(fallback=rs[0]["set"]["fallback"], labels=rs[0]["keys"], n=len(rs), n_fit=len(fit_p),
                  n_cert=len(cert_p))
-        if len(fit_p) < min_per_set:
-            out[sid] = dict(e, fallback_threshold=None, reason=f"{len(fit_p)} FIT questions < {min_per_set}")
+        if len(fit_p) < max(1, min_per_set):
+            out[sid] = dict(e, fallback_threshold=None, reason=f"{len(fit_p)} FIT questions < {max(1, min_per_set)}")
             continue
         best = max(FALLBACK_GRID, key=lambda t: set_metrics(fit_p, t)["iou"])
         fitted, default = set_metrics(cert_p, best), set_metrics(cert_p, None)
@@ -794,71 +1031,90 @@ def fit_fallback(sets, T, min_per_set=30):
     return out
 
 
-def per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk):
-    """The certified threshold of every type on its own decisions: a temperature changes neither the order of a type's
-    yes/no confidences nor (up to ties) of its other confidences, so the accepted decisions do not depend on it, while
-    one threshold pooled over the types moves with the temperatures of the others."""
+def per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk, tempered=None, baseline=None, keep=()):
+    """The certified threshold of every type on its own decisions, while one threshold pooled over the types moves
+    with the temperatures of the others. A temperature keeps the order of a type's yes/no confidences (the top
+    probability is monotone in T for two options), not of choice and score ones: with three or more options it can
+    swap two decisions (logits [0, -3, -3] and [0, -2, -20]: 0.909 > 0.881 at T = 1, 0.403 < 0.512 at T = 10), and
+    format-2 choice buckets have temperatures of their own. The levels are therefore ordered as served, with the
+    temperatures fitted on the same FIT decisions. Decisions that share a group are counted as fewer independent ones
+    when their errors correlate (icc on FIT). `tempered`: a Tempered of temps / buckets to reuse. A type in `keep`
+    takes the threshold `baseline` certified for it (with the shipped temperature `temps` holds for it), measured on
+    FIT and CERT."""
+    tempered = tempered or Tempered(temps, buckets)
     out = {}
     for t in PRIMS:
-        cf = served([r for r in fit_rows if r["prim"] == t], temps, buckets)
-        if not cf:
+        rf = [r for r in fit_rows if r["prim"] == t]
+        if not rf and t not in keep:
             continue
-        cc = served([r for r in cert_rows if r["prim"] == t], temps, buckets)
-        thr = threshold(cf, risk)
-        if thr is None:
-            out[t] = dict(confidence=None, reason=no_threshold_reason(cf, risk))
-            continue
-        g_fit, g_cert = gate(cf, thr), gate(cc, thr)
-        out[t] = dict(confidence=thr, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"],
-                      fit_upper95=g_fit["upper95"], cert_coverage=g_cert["coverage"], cert_error=g_cert["error"],
-                      cert_upper95=g_cert["upper95"], cert_accepted=g_cert["accepted"])
+        rc = [r for r in cert_rows if r["prim"] == t]
+        cf, cc = tempered.cs(rf), tempered.cs(rc)
+        rho, deff = design_effect(cf, [r["group"] for r in rf])  # FIT's rho, each side's own group sizes
+        deff_c = design_effect_of([r["group"] for r in rc], rho)
+        if t in keep:  # FIT and CERT together test it (neither certified it), with their own design effect
+            _, deff_all = design_effect(cf + cc, [r["group"] for r in rf + rc])
+            out[t] = kept_entry(cf, cc, shipped_threshold(baseline, risk, t), risk, deff, deff_c, deff_all)
+        else:
+            out[t], _ = certify(cf, cc, risk, deff, deff_c)
+        if rho:
+            out[t].update(icc=rho, design_effect=deff)
     return out
 
 
-def effective_gate(rows, temps, buckets, entry):
-    """Coverage and error of the decisions basal-serve automates with this threshold entry: each type at its own
-    certified threshold; a type without one is not automated (deferred)."""
+def kept_entry(cf, cc, thr, risk, deff=1.0, deff_c=1.0, deff_all=1.0):
+    """--keep-shipped: the entry of a type's shipped threshold thr (certified on the compared file's data), with its
+    coverage, error and bound on this file's FIT (cf) and CERT (cc) decisions; withdrawn (null: basal-serve defers)
+    when they refute it at `risk`, as a fitted threshold CERT refutes (withdrawn). Neither split took part in
+    certifying it, so both test it together, counted as the independent decisions they are worth (deff_all)."""
+    if thr is None:
+        return dict(confidence=None, kept="shipped", reason="the compared file has no threshold for this type at this "
+                                                            "max_error")
+    g_fit, g_cert, g_all = gate(cf, thr, deff), gate(cc, thr, deff_c), gate(cf + cc, thr)
+    entry = dict(confidence=thr, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"], fit_upper95=g_fit["upper95"],
+                 cert_coverage=g_cert["coverage"], cert_error=g_cert["error"], cert_upper95=g_cert["upper95"],
+                 cert_accepted=g_cert["accepted"], kept="shipped")
+    n, e = g_all["accepted"], g_all["errors"]
+    if withdrawn(dict(confidence=thr, cert_accepted=n, cert_error=g_all["error"]), risk, deff_all)["confidence"] is None:
+        entry = dict(entry, confidence=None, refuted=thr,
+                     reason=f"the compared file's threshold {thr:.4f}, but your FIT and CERT decisions refute it: {e} "
+                            f"error{'' if e == 1 else 's'} in {n} accepted, a one-sided 95% lower bound above {risk:g}")
+    return entry
+
+
+def automated_gate(rows, tempered, cal, risk):
+    """Share and error of the decisions basal-serve automates at max_error `risk` with calibration `cal` (rows tempered
+    with its temperatures): each type at the threshold the server applies to it (server.certified: its own; a type
+    without one is not automated)."""
     if not rows:
         return dict(coverage=None, error=None)
-    acc = []
-    for r, (c, ok) in zip(rows, served(rows, temps, buckets)):
-        thr = type_threshold(entry, r["prim"])
-        if thr is not None and c >= thr:
-            acc.append(ok)
+    acc = [ok for r, (c, ok) in zip(rows, tempered.cs(rows))
+           if (thr := certified(cal, risk, r["prim"])) is not None and c >= thr]
     return dict(coverage=len(acc) / len(rows), error=(len(acc) - sum(acc)) / len(acc) if acc else None)
+
+
+def effective_gate(rows, temps, buckets, entry):
+    """automated_gate of a fitted threshold entry (every type at its own certified threshold)."""
+    return automated_gate(rows, Tempered(temps, buckets), {"thresholds": {"1.0": entry}}, 1.0)
 
 
 def served_gate(rows, temps, buckets, cal, risk):
-    """Share and error of the decisions basal-serve automates at max_error `risk` with the calibration `cal` (its
-    temperatures given as temps / buckets): each type at the threshold the server applies to it (server.certified)."""
-    if not rows:
-        return dict(coverage=None, error=None)
-    acc = []
-    for r, (c, ok) in zip(rows, served(rows, temps, buckets)):
-        thr = certified(cal, risk, r["prim"])
-        if thr is not None and c >= thr:
-            acc.append(ok)
-    return dict(coverage=len(acc) / len(rows), error=(len(acc) - sum(acc)) / len(acc) if acc else None)
+    """automated_gate of a calibration as basal-serve applies it (its temperatures given as temps / buckets)."""
+    return automated_gate(rows, Tempered(temps, buckets), cal, risk)
 
 
 def floor_thresholds(thresholds, targets):
-    """A confidence certified at a target error is certified at every looser target too (its bound is below both), so a
-    looser target never keeps a stricter threshold than a tighter one: the scan stops at the first failing level after
-    a pass, and at a loose target it can pass early on a small top level and stop on a few errors below it (basal-omni
-    mini FP8, 17 Oct 2026: 5% at 0.9999 against 1% at 0.9587). Floors the pooled and per-type entries in place, marking
-    them "floored_from"; returns the targets whose entries changed."""
-    changed = set()
-    rs = sorted(float(r) for r in targets)
-    for lo, hi in zip(rs, rs[1:]):
-        a, b = thresholds[str(lo)], thresholds[str(hi)]
-        for t, e in (a.get("per_type") or {}).items():
-            eh = (b.get("per_type") or {}).get(t) or {}
-            if e.get("confidence") is not None and (eh.get("confidence") is None or eh["confidence"] > e["confidence"]):
-                b.setdefault("per_type", {})[t] = dict(e, floored_from=str(lo))
-                changed.add(str(hi))
-        if a.get("confidence") is not None and (b.get("confidence") is None or b["confidence"] > a["confidence"]):
-            b.update({k: v for k, v in a.items() if k not in ("per_type", "pooled")}, floored_from=str(lo))
-            changed.add(str(hi))
+    """floor() of the per-type entries and of the pooled ones of thresholds {target: entry} (in place) -> the targets
+    whose entries changed."""
+    keys, changed = [str(float(r)) for r in targets], set()
+    for t in sorted({t for k in keys for t in (thresholds[k].get("per_type") or {})}):
+        per = {k: ((thresholds[k].get("per_type") or {}).get(t) or {"confidence": None}) for k in keys}
+        for k in floor(per):
+            thresholds[k].setdefault("per_type", {})[t] = per[k]
+            changed.add(k)
+    pooled = {k: {x: v for x, v in thresholds[k].items() if x not in ("per_type", "pooled")} for k in keys}
+    for k in floor(pooled):
+        thresholds[k] = dict(pooled[k], **{x: thresholds[k][x] for x in ("per_type", "pooled") if x in thresholds[k]})
+        changed.add(k)
     return changed
 
 
@@ -917,67 +1173,192 @@ def fit_conformal(fit_rows, cert_rows, temps, buckets, levels):
     return dict(method=CONFORMAL_METHOD, levels=out)
 
 
+def row_problem(r):
+    """Why a row (an engine readout, or a line of a --save-rows file) cannot enter the fit, None when it can: its
+    probabilities must be finite numbers in [0, 1], one per option (at least two; multi: one per label), and its gold
+    an option index (multi: a list of label indices)."""
+    if not isinstance(r, dict) or r.get("prim") not in PRIMS + ("multi",):
+        return "not a row of a decision type"
+    p, g = r.get("p"), r.get("gold")
+    if not isinstance(p, list) or len(p) < (1 if r["prim"] == "multi" else 2) or any(isinstance(x, bool) or not isinstance(x, (int, float))
+                                                    or not 0 <= x <= 1 for x in p):  # NaN fails 0 <= x
+        return "probabilities that are not finite numbers in [0, 1]"
+    if r.get("keys") is not None and len(r["keys"]) != len(p):
+        return f"{len(p)} probabilities for {len(r['keys'])} options"
+    golds = g if r["prim"] == "multi" and isinstance(g, list) else [g]
+    if r["prim"] != "multi" and isinstance(g, list) or any(isinstance(x, bool) or not isinstance(x, int)
+                                                           or not 0 <= x < len(p) for x in golds):
+        return f"gold {g!r} is not an option index"
+    return None
+
+
+def clean_rows(rows):
+    """The one boundary of the rows (engine readouts through raw_rows, or the lines of a --save-rows file) -> (the rows
+    that can enter the fit, "line N: why" of the others): row_problem."""
+    kept, dropped = [], []
+    for r in rows:
+        why = row_problem(r)
+        if why:
+            dropped.append(f"line {r.get('line', '?') if isinstance(r, dict) else '?'}: {why}")
+        else:
+            kept.append(r)
+    return kept, dropped
+
+
+def shipped_threshold(baseline, risk, t):
+    """The compared file's own threshold for type t at max_error risk (thresholds[risk].per_type[t]), None when it has
+    none. Unlike server.certified, never the pooled threshold of a format-1 file without per_type (the basal-1.5
+    files): it was certified over all the types together, so kept per type it would become a certificate of each."""
+    entry = ((baseline or {}).get("thresholds") or {}).get(str(float(risk))) or {}
+    return ((entry.get("per_type") or {}).get(t) or {}).get("confidence")
+
+
+def check_keep(keep, baseline):
+    """--keep-shipped: the types to keep, in PRIMS order; SystemExit when a type is not choice / noul / score, or the
+    compared file has no temperature or no per-type threshold for it (a shipped threshold holds with its temperature
+    only; shipped_threshold)."""
+    keep = set(keep)
+    if not keep:
+        return ()
+    if keep - set(PRIMS):
+        raise SystemExit(f"--keep-shipped {','.join(sorted(keep - set(PRIMS)))}: give question types among "
+                         f"{', '.join(PRIMS)} (an act question counts as its base type)")
+    shipped_T = (baseline or {}).get("temperature_per_prim") or {}
+    for t in sorted(keep):
+        if t not in shipped_T:
+            raise SystemExit(f"--keep-shipped {t}: the compared calibration has no {t} temperature to keep "
+                             "(give --calibration FILE or --model; not with --no-calibration)")
+        risks = [float(r) for r in (baseline.get("thresholds") or {})]
+        if any(shipped_threshold(baseline, r, t) is not None for r in risks):
+            continue
+        if any(certified(baseline, r, t) is not None for r in risks):
+            raise SystemExit(f"--keep-shipped {t}: the compared calibration has no {t} threshold of its own, only one "
+                             "pooled over all the types (a file written before per-type thresholds): it was not "
+                             f"certified on {t} decisions, so it is not kept as their certificate")
+        raise SystemExit(f"--keep-shipped {t}: the compared calibration has no {t} threshold to keep (a file fitted "
+                         "on other option orders, another layout or another model loses its thresholds, as in "
+                         "basal-serve)")
+    return tuple(t for t in PRIMS if t in keep)
+
+
+# the engines with a calibration file of their own, CALIBRATION.<engine>.json (server.calibration_name); the others
+# (fast, eager, mps, strix: the bf16 path) share CALIBRATION.json
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
+
+
+def engine_family(engine):
+    """The calibration file an engine name (calibration_name, or a file's "engine" field) stands for: its
+    CALIBRATION.<engine>.json engine (a vLLM preset: vllm), "bf16" for the engines of CALIBRATION.json, None when
+    unknown."""
+    if not engine or engine == "unknown":
+        return None
+    head = str(engine).split(".")[0]
+    return head if head in ENGINE_FILES else "bf16"
+
+
+def file_engine(data, path):
+    """The engine a compared calibration holds for (engine_family): its "engine" field (basal-calibrate writes it),
+    else its file name (CALIBRATION.json and its .o<N> / .<layout> variants: bf16; CALIBRATION.<engine>...json: that
+    engine); None when neither says (a file of another name)."""
+    if data.get("engine"):
+        return engine_family(data["engine"])
+    m = re.fullmatch(r"CALIBRATION((?:\.[^.]+)*)\.json", Path(path).name if path else "")
+    if not m:
+        return None
+    parts = m.group(1).split(".")[1:]
+    return parts[0] if parts and parts[0] in ENGINE_FILES else "bf16"
+
+
+def check_keep_engine(keep, baseline, path, kind, quant, preset=None):
+    """--keep-shipped: SystemExit when the compared file holds for another engine than this run's (its thresholds were
+    certified on that engine's probabilities, which a bf16 file's are not for GGUF or MLX); a warning when it does not
+    say which engine."""
+    if not keep or not baseline:
+        return
+    name = Path(path).name if path else "the compared calibration"
+    have, want = file_engine(baseline, path), engine_family(calibration_name(kind, quant, preset) or "fast")
+    if have is None:
+        print(f"warning: --keep-shipped: {name} does not say which engine it was fitted on (no \"engine\" field); its "
+              "kept thresholds hold only on that engine's probabilities", file=sys.stderr)
+    elif have != want:
+        raise SystemExit(f"--keep-shipped: {name} holds for the {have} engine, this run reads the {want} one: its "
+                         "thresholds were certified on that engine's probabilities (compare with the file of this "
+                         "engine, or leave out --keep-shipped)")
+
+
+def kept_from(path, data):
+    """fitted_on.kept_shipped_from: the compared file the kept types come from (its name, the sha256 of its bytes and
+    its certified_on when it says), so that the written file names where their thresholds were certified."""
+    out = dict(file=Path(path).name, sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest())
+    if isinstance(data.get("certified_on"), str):
+        out["certified_on"] = data["certified_on"]
+    return out
+
+
 def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, reference=None, min_per_set=30,
-        min_blend=MIN_BLEND, conformal=()):
+        min_blend=MIN_BLEND, conformal=(), keep=()):
     """Rows with uncalibrated probabilities -> (calibration dict, report for the table). fmt 2: calibration file 2,
-    with the choice temperatures per option-count bucket. Multi rows fit the fallback_threshold of their label set."""
+    with the choice temperatures per option-count bucket. Multi rows fit the fallback_threshold of their label set.
+    Rows that cannot enter the fit (clean_rows: NaN probabilities, a gold out of range) are left out and reported.
+    The types in `keep` (--keep-shipped, see check_keep) take the temperatures and thresholds of `baseline`."""
+    rows, dropped = clean_rows(rows)
+    if not rows:
+        raise SystemExit("no decisions to fit: " + "; ".join(dropped[:3]))
     sets = [r for r in rows if r["prim"] == "multi"]
     rows = [r for r in rows if r["prim"] != "multi"]
     fit_rows = [r for r in rows if not is_cert(r["group"])]
     cert_rows = [r for r in rows if is_cert(r["group"])]
     shipped_T = baseline.get("temperature_per_prim", {})
     shipped_B = baseline.get("temperature_per_bucket", {}) if fmt == 2 else {}
-    temps, source, buckets, bsource = fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend)
-    cs_fit, cs_cert = served(fit_rows, temps, buckets), served(cert_rows, temps, buckets)
-    shipped_cert = served(cert_rows, shipped_T, shipped_B)
-    thresholds, report = {}, dict(types={}, targets={}, n_fit=len(fit_rows), n_cert=len(cert_rows), compared={})
-    automated, automated_pooled, automated_error = {}, {}, {}
+    keep = check_keep(keep, baseline)
+    temps, source, buckets, bsource = fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend, keep)
+    fitted, shipped = Tempered(temps, buckets), Tempered(shipped_T, shipped_B)  # each row tempered once
+    cs_fit, cs_cert = fitted.cs(fit_rows), fitted.cs(cert_rows)
+    shipped_cert = shipped.cs(cert_rows)
+    thresholds, report = {}, dict(types={}, targets={}, n_fit=len(fit_rows), n_cert=len(cert_rows), compared={},
+                                  dropped=dropped)
+    _, deff_pool = design_effect(cs_fit, [r["group"] for r in fit_rows])
     for risk in targets:
-        thr = threshold(cs_fit, risk)
-        g_fit, g_cert = gate(cs_fit, thr), gate(cs_cert, thr)
-        if thr is None:
-            entry = dict(confidence=None, method=METHOD, reason=no_threshold_reason(cs_fit, risk))
-        else:
-            entry = dict(confidence=thr, method=METHOD, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"],
-                         fit_upper95=g_fit["upper95"], cert_coverage=g_cert["coverage"], cert_error=g_cert["error"],
-                         cert_upper95=g_cert["upper95"], cert_accepted=g_cert["accepted"])
-        entry["per_type"] = per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk)
+        entry, g_cert = certify(cs_fit, cs_cert, risk, deff_pool, veto=False, method=True)  # informational
+        entry["per_type"] = per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk, fitted, baseline, keep)
         entry["pooled"] = POOLED_NOTE
         thresholds[str(float(risk))] = entry
-        eff = effective_gate(cert_rows, temps, buckets, entry)
-        automated[str(float(risk))] = eff["coverage"]
-        automated_error[str(float(risk))] = eff["error"]
-        automated_pooled[str(float(risk))] = (g_cert["coverage"] if thr is not None else 0.0) if cs_cert else None
         if (baseline.get("thresholds") or {}).get(str(float(risk))):  # the compared file as basal-serve applies it
-            report["compared"][str(float(risk))] = served_gate(cert_rows, shipped_T, shipped_B, baseline, risk)
-        old = (baseline.get("thresholds") or {}).get(str(float(risk)), {}).get("confidence")
+            report["compared"][str(float(risk))] = automated_gate(cert_rows, shipped, baseline, risk)
+        old = ((baseline.get("thresholds") or {}).get(str(float(risk))) or {}).get("confidence")
         report["targets"][risk] = dict(shipped=old, shipped_cert=gate(shipped_cert, old) if old is not None else None,
-                                       fitted=entry, fitted_cert=g_cert)
-    for k in floor_thresholds(thresholds, targets):  # the automated share of a floored target, as served
-        eff = effective_gate(cert_rows, temps, buckets, thresholds[k])
+                                       fitted=entry, fitted_cert=g_cert,
+                                       shipped_per_type={t: c for t in PRIMS
+                                                         if (c := shipped_threshold(baseline, risk, t)) is not None})
+    for k in floor_thresholds(thresholds, targets):  # a floored target's figures, as served
+        report["targets"][float(k)].update(fitted=thresholds[k], fitted_cert=gate(cs_cert, thresholds[k]["confidence"]))
+    automated, automated_pooled, automated_error = {}, {}, {}
+    for k, entry in thresholds.items():
+        eff = automated_gate(cert_rows, fitted, {"thresholds": thresholds}, float(k))
         automated[k], automated_error[k] = eff["coverage"], eff["error"]
-        thr = thresholds[k]["confidence"]
-        if thr is not None and cs_cert:
-            automated_pooled[k] = gate(cs_cert, thr)["coverage"]
-        report["targets"][float(k)]["fitted_cert"] = gate(cs_cert, thr)
+        automated_pooled[k] = gate(cs_cert, entry["confidence"])["coverage"] if cs_cert else None
     for t in PRIMS:
         rs = [r for r in rows if r["prim"] == t]
         if not rs:
             continue
         cert = [r for r in cert_rows if r["prim"] == t]
         # as served: a choice question of a format-2 file gets its option-count bucket temperature first
+        fit_t = [r for r in rs if not is_cert(r["group"])]
         report["types"][t] = dict(n=len(rs), n_fit=len(rs) - len(cert), n_cert=len(cert),
+                                  fit_groups=len({r["group"] for r in fit_t}),
+                                  **dict(zip(("icc", "design_effect"),
+                                             design_effect(fitted.cs(fit_t), [r["group"] for r in fit_t]))),
                                   accuracy=float(np.mean([ok for _, ok in served(rs, {})])),
                                   T_shipped=shipped_T.get(t), T=temps.get(t), source=source.get(t, "default 1.0"),
-                                  ece_shipped=ece(served(cert, shipped_T, shipped_B)),
-                                  ece=ece(served(cert, temps, buckets)))
+                                  ece_shipped=ece(shipped.cs(cert)), ece=ece(fitted.cs(cert)))
         if fmt == 2 and t == "choice":  # format 2: a choice question takes its bucket's temperature first
             report["types"][t]["not_served"] = dict(shipped=buckets_cover(shipped_B), fitted=buckets_cover(buckets))
     gates = dict(ece_lofo=lofo(fit_rows, cert_rows, shipped_T, shipped_B, min_per_type, fmt, min_family, reference,
-                               min_blend=min_blend),
+                               min_blend=min_blend, keep=keep),
                  automated_at=automated, automated_error=automated_error, automated_at_pooled=automated_pooled,
                  min_family=min_family)
     report["gates"] = gates
+    report["kept"] = list(keep)
     multi = fit_fallback(sets, temps.get("noul", 1.0), min_per_set) if sets else {}
     report["multi"] = multi
     extra = dict(gates=gates)
@@ -999,29 +1380,62 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
                                                T_shipped_type=old is None,
                                                T=new if new is not None else temps.get("choice"), T_type=new is None,
                                                source=bsource[name],
-                                               ece_shipped=ece(served(cert, shipped_T, shipped_B)),
-                                               ece=ece(served(cert, temps, buckets)))
+                                               ece_shipped=ece(shipped.cs(cert)), ece=ece(fitted.cs(cert)))
         cal = {"prompt": 2, "temperature_per_prim": temps, "temperature_per_bucket": buckets,
                "temperature_source": dict(source, **{f"choice {k}": v for k, v in bsource.items()}),
                "thresholds": thresholds, **extra}
         return cal, report
-    return dict(temperature_per_prim=temps, temperature_source=source, thresholds=thresholds, **extra), report
+    # (prompt 1 said, as a file 2 says 2: basal-serve refuses the file for a model of the other format at start-up)
+    return dict(prompt=1, temperature_per_prim=temps, temperature_source=source, thresholds=thresholds, **extra), report
 
 
-def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None):
+def as_served(data, path, fmt=None):
+    """The compared file as basal-serve reads it, checked before any readout: SystemExit where basal-serve refuses it
+    at start-up (a temperature that is no finite number above 0, a bad bucket name, a file of another prompt format
+    than fmt, the model's: check_calibration), and its temperatures as numbers (basal-serve reads "1.2" as 1.2; the
+    fit blended and printed the text and failed after the whole readout). fmt None: the file's own format."""
+    if not data:
+        return data
+    check_calibration(data, fmt if fmt is not None else data.get("prompt", 1), path)
+    out = dict(data)
+    prim, buckets = data.get("temperature_per_prim"), data.get("temperature_per_bucket")
+    if isinstance(prim, dict):
+        out["temperature_per_prim"] = {t: float(T) if t in QUESTION_TYPES else T for t, T in prim.items()}
+    if isinstance(buckets, dict):
+        out["temperature_per_bucket"] = {t: {b: float(T) for b, T in bs.items()} if t in QUESTION_TYPES else bs
+                                         for t, bs in buckets.items()}
+    return out
+
+
+def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
+             fmt=None, served=None):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
     (server.load_calibration: the model's file for those orders when it ships one; a file fitted on other orders
-    without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) -> (calibration,
-    its file or None)."""
+    without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) and, with
+    `identity` = (model, revision, adapter identity) of the decisions, without the thresholds of a file fitted on
+    another model, revision or adapter (as basal-serve keeps an own file: validate_baseline) -> (calibration, its file
+    or None, why its thresholds were left out or None). --url to a server with --adapter (adapter None, the adapter's
+    identity in `identity`): the model's file is the base model's, without its thresholds, as load_calibration keeps
+    it in process. served: (snapshot, model_files digest) the identity's revision is checked on instead of md, when
+    md is not that revision's snapshot (--url to a server that runs another revision: (None, its digest))."""
     if off or (md is None and not path):
-        return {}, None
+        return {}, None, None
     if orders is None:  # a server that does not report its orders: the file as it is
         f = calibration_file(md, kind, path, quant, preset, layout)
-        return (json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}), f
-    data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter)
+        data, why = (json.loads(read_text(f)) if f.exists() else {}), None
+    else:
+        data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter)
+    if why is None and identity is not None and data:
+        imd, files = served if served is not None else (md, None)
+        mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files)
+        if mismatch:
+            why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
+    if why is None and adapter is None and identity is not None and identity[2] and not path and data:
+        why = f"{f.name} belongs to the base model, read with --adapter {identity[2]}"
+        data = {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why:
         print(f"warning: {why}: its thresholds are not compared or kept (as in basal-serve)", file=sys.stderr)
-    return data, f if f.exists() else None
+    return as_served(data, f, fmt), (f if f.exists() else None), why
 
 
 def task_rows(units, responses):
@@ -1033,7 +1447,10 @@ def task_rows(units, responses):
         if isinstance(r, Exception):
             failed[u["req"]] = f"line {u['line']}: {r}"
             continue
-        a = r["answers"][u["name"]]
+        a = (r.get("answers") or {}).get(u["name"])
+        if not isinstance(a, dict):
+            failed[(u["req"], u["name"])] = f"line {u['line']}, question {u['name']!r}: no answer"
+            continue
         if u["task"] == "classify":
             conf, ok = a["confidence"], a["label"] == u["gold"]
         elif u["task"] == "verify":
@@ -1045,6 +1462,9 @@ def task_rows(units, responses):
                 continue
             kind, gold = u["gold"]
             conf, ok = f["confidence"], field_correct(kind, f["value"], gold)
+        if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1:  # NaN is not in [0, 1]
+            failed[(u["req"], u["name"], u["part"])] = f"line {u['line']}, question {u['name']!r}: confidence {conf!r}"
+            continue
         rows.append(dict(task=u["task"], group=u["group"], c=float(conf), ok=bool(ok)))
     return rows, list(failed.values())
 
@@ -1060,29 +1480,19 @@ def fit_tasks(rows, targets, shipped=None):
             continue
         cf = [(r["c"], r["ok"]) for r in rs if not is_cert(r["group"])]
         cc = [(r["c"], r["ok"]) for r in rs if is_cert(r["group"])]
+        rho, deff = design_effect(cf, [r["group"] for r in rs if not is_cert(r["group"])])
+        deff_c = design_effect_of([r["group"] for r in rs if is_cert(r["group"])], rho)
         e = dict(n=len(rs), n_fit=len(cf), n_cert=len(cc), accuracy=float(np.mean([r["ok"] for r in rs])),
+                 fit_groups=len({r["group"] for r in rs if not is_cert(r["group"])}), icc=rho, design_effect=deff,
                  method=METHOD, targets={})
         for risk in targets:
             old = ((shipped or {}).get(t) or {}).get(str(float(risk)))
             if old is not None:
                 e.setdefault("shipped", {})[str(float(risk))] = dict(confidence=old, cert=gate(cc, old))
-            thr = threshold(cf, risk) if cf else None
-            if thr is None:
-                e["targets"][str(float(risk))] = dict(
-                    confidence=None, reason=no_threshold_reason(cf, risk) if cf else "no FIT decisions")
-                continue
-            g_fit, g_cert = gate(cf, thr), gate(cc, thr)
-            e["targets"][str(float(risk))] = dict(
-                confidence=thr, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"], fit_upper95=g_fit["upper95"],
-                cert_coverage=g_cert["coverage"], cert_error=g_cert["error"], cert_upper95=g_cert["upper95"],
-                cert_accepted=g_cert["accepted"])
-            thresholds.setdefault(t, {})[str(float(risk))] = thr
-        rs_ = sorted(float(r) for r in targets)  # a looser target never keeps a stricter threshold (floor_thresholds)
-        for lo, hi in zip(rs_, rs_[1:]):
-            a, b = e["targets"][str(lo)], e["targets"][str(hi)]
-            if a["confidence"] is not None and (b["confidence"] is None or b["confidence"] > a["confidence"]):
-                e["targets"][str(hi)] = dict(a, floored_from=str(lo))
-                thresholds.setdefault(t, {})[str(hi)] = a["confidence"]
+            e["targets"][str(float(risk))], _ = certify(cf, cc, risk, deff, deff_c)
+        floor(e["targets"])  # a looser target never keeps a stricter threshold
+        thresholds.update({t: {k: x["confidence"] for k, x in e["targets"].items() if x["confidence"] is not None}}
+                          if any(x["confidence"] is not None for x in e["targets"].values()) else {})
         report[t] = e
     return thresholds, report
 
@@ -1096,7 +1506,7 @@ def reference_values(ref):
     p = Path(ref)
     if not p.exists():
         raise SystemExit(f"--reference {ref}: not {' or '.join(REFERENCE)} and no such file")
-    lf = (json.loads(p.read_text(encoding="utf-8")).get("gates") or {}).get("ece_lofo") or {}
+    lf = (json.loads(read_text(p)).get("gates") or {}).get("ece_lofo") or {}
     vals = {t: v["mean"] for t, v in lf.items() if isinstance(v, dict) and v.get("mean") is not None}
     if not vals:
         raise SystemExit(f"--reference {ref}: the file has no gates.ece_lofo means")
@@ -1167,7 +1577,8 @@ def table(report):
             per = r["fitted"].get("per_type") or {}
             lines.append(f"  {risk:g} per type: " + ", ".join(
                 f"{t} " + (f"{x['confidence']:.4f} ({pct(x['cert_coverage'])})" if x.get("confidence") is not None
-                           else "none (defers)") for t, x in per.items()))
+                           else "none (defers)") + (" kept shipped" if x.get("kept") else "")
+                for t, x in per.items()))
     if report.get("multi"):
         lines += ["", f"multi fallback     {'label set':<18}{'n':>5}{'threshold':>11}   {'IoU default -> fitted':<22}"
                       f"{'empty acc.':<17}false-empty"]
@@ -1214,11 +1625,26 @@ def task_table(report):
     return "\n".join(lines)
 
 
+def clustered(name, n_fit, groups, rho=None, deff=None):
+    """The note of a type or task with more FIT decisions than groups (None when each group has one): how strongly
+    their errors go together within a group, and so how much the bound discounts them."""
+    if not groups or n_fit <= groups:
+        return None
+    head = f"{name}: {n_fit} FIT decisions in {groups} groups ({n_fit / groups:.1f} per group)"
+    if not rho:
+        return head + ": their errors do not go together within a group (ICC 0), so the bound counts them as they are"
+    return (head + f": their errors go together within a group (ICC {rho:.2f}), so the bound counts them as "
+            f"{deff:.2f} times fewer independent decisions; certifying a target takes more labelled groups, not more "
+            "decisions per group")
+
+
 def task_warnings(report, dropped=()):
     out = []
     for t, e in report.items():
         if e["n"] < RECOMMENDED:
             out.append(f"{t}: only {e['n']} labelled decisions: the bounds are loose")
+        if clustered(t, e["n_fit"], e.get("fit_groups"), e.get("icc"), e.get("design_effect")):
+            out.append(clustered(t, e["n_fit"], e.get("fit_groups"), e.get("icc"), e.get("design_effect")))
         for risk, x in e["targets"].items():
             if x["confidence"] is None:
                 out.append(f"max_error {float(risk):g}: {t} has no certified threshold; its answers report "
@@ -1238,16 +1664,31 @@ def warnings(report, targets):
         out.append(f"only {n} labelled decisions: the bounds are loose (a few hundred usually certify 5%)")
     if not report["n_fit"] or not report["n_cert"]:
         out.append("one side of the FIT / CERT split is empty: use more groups")
+    if report.get("dropped"):
+        out.append(f"{len(report['dropped'])} row(s) left out of the fit: " + "; ".join(report["dropped"][:3]))
     for t, r in report["types"].items():
+        if clustered(t, r["n_fit"], r.get("fit_groups"), r.get("icc"), r.get("design_effect")):
+            out.append(clustered(t, r["n_fit"], r.get("fit_groups"), r.get("icc"), r.get("design_effect")))
         if r["source"].startswith("fitted") and any(math.isclose(r["T"], x) for x in T_GRID):
             out.append(f"{t}: the fitted temperature is at the edge of the search ({r['T']:.2f}): too few errors "
                        "or too few decisions to fit it; label more or raise --min-per-type")
+    for b, r in (report.get("buckets") or {}).items():
+        if r.get("T") is not None and not r.get("T_type") and str(r.get("source", "")).startswith("fitted") \
+                and any(math.isclose(r["T"], x) for x in T_GRID):
+            out.append(f"choice {b} options: the fitted temperature is at the edge of the search ({r['T']:.2f}): too "
+                       "few errors or too few decisions to fit it")
     for risk in targets:
         r = report["targets"][risk]
         for t, x in (r["fitted"].get("per_type") or {}).items():
             if x.get("confidence") is None:
+                shipped = (r.get("shipped_per_type") or {}).get(t)
                 out.append(f"max_error {risk:g}: {t} has no certified threshold; basal-serve defers every automatic "
-                           f"action of act and tool on {t} questions with this max_error")
+                           f"action of act and tool on {t} questions with this max_error"
+                           + (f" (the compared file certified {shipped:.4f}: --keep-shipped {t} keeps its {t} "
+                              "temperature and thresholds together)" if shipped is not None and not x.get("kept")
+                              else "")
+                           + (f" (the kept shipped threshold {x['refuted']:.4f} is refuted by your FIT and CERT "
+                              "decisions)" if x.get("kept") and x.get("refuted") is not None else ""))
             elif cert_note(t, risk, x):
                 out.append(cert_note(t, risk, x))
     for t, g in ((report.get("gates") or {}).get("ece_lofo") or {}).items():
@@ -1298,33 +1739,61 @@ def engine_name(kind, quant, preset=None):
 def refit(a, targets, reference, reference_name):
     """--from-rows: the fit on the probabilities a --save-rows run recorded (no engine). The baseline is --calibration,
     else the file that run compared with."""
-    lines = Path(a.input).read_text(encoding="utf-8").splitlines()
-    head = json.loads(lines[0])
-    if head.get("basal_calibrate_rows") != 1:
+    try:
+        lines = read_lines(a.input)
+    except (OSError, UnicodeDecodeError) as e:  # a binary file, a directory
+        raise SystemExit(f"{a.input}: not a file written by basal-calibrate --save-rows ({type(e).__name__})") from None
+    try:
+        head = json.loads(lines[0])
+    except (IndexError, ValueError):
+        head = {}
+    if not isinstance(head, dict) or head.get("basal_calibrate_rows") != 1:
         raise SystemExit(f"{a.input}: not a file written by basal-calibrate --save-rows")
-    rows = [json.loads(x) for x in lines[1:] if x.strip()]
-    small = sample_size(rows, [], targets)
+    rows = []
+    for i, x in enumerate(lines[1:], 2):
+        if not x.strip():
+            continue
+        try:
+            row = json.loads(x)
+        except ValueError:
+            row = None
+        if not isinstance(row, dict):
+            raise SystemExit(f"{a.input}: line {i} is not a row written by basal-calibrate --save-rows")
+        rows.append(row)
+    good, _ = clean_rows(rows)  # what fit() keeps (it reports the others): the counts below
+    small = sample_size(good, [], targets)
     for w in small:
         print(f"warning: {w}", file=sys.stderr)
     base_file = None if a.no_calibration else (
         Path(a.calibration) if a.calibration else (Path(head["baseline"]) if head.get("baseline") else None))
-    baseline = json.loads(base_file.read_text(encoding="utf-8")) if base_file is not None and base_file.exists() else {}
-    fo = calibration_orders(baseline)
-    if baseline and fo is not None and head.get("orders") is not None and fo != head["orders"]:  # as basal-serve
-        print(f"warning: {base_file.name} was fitted on {fo} option order(s), the rows on {head['orders']}: its "
-              "thresholds are not compared or kept (as in basal-serve)", file=sys.stderr)
-        baseline = {k: v for k, v in baseline.items() if k not in ("thresholds", "multi", "task_thresholds")}
+    baseline = as_served(json.loads(read_text(base_file)), base_file, head.get("fmt")) \
+        if base_file is not None and base_file.exists() else {}
+    why = validate_baseline(baseline, base_file.name, head.get("orders"), head.get("layout"),
+                            (head.get("model") if head.get("model") not in (None, "None") else None,
+                             head.get("revision"), head.get("adapter"), None, head.get("kind"),
+                             head.get("model_files"), head.get("model_content"))) if baseline else None
+    if baseline and not why and not a.calibration and head.get("baseline_why"):
+        why = head["baseline_why"]  # the run left out this file's thresholds (the base model's under --adapter)
+    if why:  # basal-serve's rule, for the model, orders and layout the rows were read with
+        print(f"warning: {why} (the rows): its thresholds are not compared or kept (as in basal-serve)",
+              file=sys.stderr)
+        baseline = {k: v for k, v in baseline.items() if k not in UNVALIDATED_OUT}
+    check_keep_engine(check_keep(a.keep_shipped, baseline), baseline, base_file, head["kind"], head["quant"],
+                      head.get("vllm_preset"))
     cal, report = fit(rows, baseline, targets, a.min_per_type, head["fmt"], a.min_family, reference, a.min_per_set,
-                      a.min_blend, a.conformal)
+                      a.min_blend, a.conformal, a.keep_shipped)
     cal["gates"]["ece_reference"] = reference_name
     cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"))
-    cal["fitted_on"] = dict(data=head["data"], decisions=sum(r["prim"] != "multi" for r in rows),
+    cal["fitted_on"] = dict(data=head["data"], decisions=sum(r["prim"] != "multi" for r in good),
                             requests=head["requests"], fit=report["n_fit"], cert=report["n_cert"],
                             per_type={t: r["n"] for t, r in report["types"].items()},
-                            multi=sum(r["prim"] == "multi" for r in rows), date=datetime.date.today().isoformat(),
+                            multi=sum(r["prim"] == "multi" for r in good), date=datetime.date.today().isoformat(),
                             model=head["model"], engine=head["engine"], orders=head["orders"],
                             split="FIT 70% / CERT 30% by group", tool=f"basal-calibrate {__version__} (--from-rows)")
-    cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision") if head.get(k) is not None})
+    cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision", "model_files", "model_content")
+                             if head.get(k) is not None})
+    if report["kept"]:
+        cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(base_file, baseline))
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
     cal["baseline"] = str(base_file) if baseline else "none"
     print(table(report))
@@ -1349,6 +1818,7 @@ def parser():
     ap.add_argument("--out", default="CALIBRATION.custom.json", help="calibration file to write")
     ap.add_argument("--url", default=None,
                     help="a running basal-serve started with --no-calibration (instead of the engine in process)")
+    add_api_key(ap)
     ap.add_argument("--calibration", default=None,
                     help="the calibration to compare with and to keep for small types (default: the file basal-serve "
                          "loads for --model and the engine)")
@@ -1364,6 +1834,10 @@ def parser():
                     help="a type (or bucket) with fewer FIT decisions than --min-per-type but at least this many gets "
                          "the fitted temperature blended with the shipped one in proportion n / --min-per-type; 0 "
                          "keeps the shipped one")
+    ap.add_argument("--keep-shipped", dest="keep_shipped", default=None,
+                    help="question types (choice,noul,score) that keep the compared file's temperature and thresholds "
+                         "together instead of being fitted, e.g. a type these labels do not certify (with task "
+                         "questions only, the compared file's decision calibration is kept whole anyway)")
     ap.add_argument("--min-family", dest="min_family", type=int, default=30,
                     help="CERT decisions of a type a family needs for its leave-one-family-out ECE")
     ap.add_argument("--min-per-set", dest="min_per_set", type=int, default=30,
@@ -1380,48 +1854,162 @@ def parser():
                          "share) without writing a calibration file")
     ap.add_argument("--strict", action="store_true",
                     help="exit with status 1 when a type's leave-one-family-out ECE is above --reference")
-    ap.add_argument("--concurrency", type=int, default=32, help="requests in flight (the engine batches them)")
+    ap.add_argument("--concurrency", type=positive, default=32, help="requests in flight (the engine batches them)")
     add_engine_args(ap.add_argument_group("engine (in process, as basal-serve)"))
     ap.set_defaults(model=None)
     return ap
 
 
-def main(argv=None):
-    a = parser().parse_args(argv)
+def options(a):
+    """The checked targets, conformal levels (into a.conformal) and LOFO reference of the command line -> (targets,
+    reference values, reference name)."""
     try:
         targets = sorted({float(x) for x in a.targets.split(",") if x.strip()})
     except ValueError:
         raise SystemExit(f"--targets {a.targets!r}: give numbers such as 0.01,0.05") from None
-    if not targets or not all(0 < r < 1 for r in targets):
-        raise SystemExit("--targets must lie between 0 and 1")
+    if not targets or not all(1e-6 <= r < 1 for r in targets):
+        raise SystemExit("--targets must lie between 1e-06 and 1 (a smaller max_error needs millions of decisions)")
     try:
         a.conformal = sorted({float(x) for x in (a.conformal or "").split(",") if x.strip()})
     except ValueError:
         raise SystemExit(f"--conformal {a.conformal!r}: give coverage levels such as 0.8,0.9,0.95") from None
     if not all(0 < x < 1 for x in a.conformal):
         raise SystemExit("--conformal levels must lie between 0 and 1")
+    # (checked before any readout: --min-family 0 and --min-blend -1 failed with a traceback after the whole run)
+    for flag, value, low in (("--min-family", a.min_family, 1), ("--min-blend", a.min_blend, 0),
+                             ("--min-per-type", a.min_per_type, 0), ("--min-per-set", a.min_per_set, 0)):
+        if value < low:
+            raise SystemExit(f"{flag} {value}: give {low} or more")
+    a.keep_shipped = tuple(x.strip() for x in (a.keep_shipped or "").split(",") if x.strip())
     if a.calibration and not Path(a.calibration).exists():
         raise SystemExit(f"--calibration {a.calibration}: no such file")
     if a.strict and a.reference is None:
         raise SystemExit("--strict needs --reference (basal-1.5 or a calibration file with gates.ece_lofo)")
-    reference, reference_name = reference_values(a.reference)
-    if a.from_rows:
-        return refit(a, targets, reference, reference_name)
+    return (targets, *reference_values(a.reference))
+
+
+def labelled(a, targets):
+    """The labelled input -> (decision requests, decisions, task requests, task decisions, sample-size warnings), the
+    warnings printed before any readout (a target these labels cannot certify)."""
     try:
         bodies, decisions, task_bodies, units = read(a.input)
     except InputError as e:
         raise SystemExit(str(e)) from None
+    except OSError as e:  # (no such file, a directory, no permission: a message, not a traceback)
+        raise SystemExit(f"{a.input}: {e.strerror or type(e).__name__}") from None
+    except UnicodeDecodeError:
+        raise SystemExit(f"{a.input}: not a text file (UTF-8, or UTF-16 with its BOM)") from None
     print(f"basal-calibrate: {len(decisions)} labelled decisions in {len(bodies)} requests"
           + (f", {len(units)} labelled task decisions in {len(task_bodies)} requests" if units else ""),
           file=sys.stderr)
     small = sample_size(decisions, units, targets)
-    for w in small:  # before the readouts: a target these labels cannot certify (feedback from BRAUN SI)
+    for w in small:
         print(f"warning: {w}", file=sys.stderr)
     if units and a.url:
         raise SystemExit("task questions (classify / verify / extract) need the engine in process: their thresholds "
                          "are certified on the answers as served with the fitted temperatures; give --model and --mode "
                          "instead of --url, or leave the task questions out")
-    fitted = {}  # settle(): the decision rows, the file to serve and the report
+    return bodies, decisions, task_bodies, units, small
+
+
+def server_identity(c, entry, a):
+    """--url --model <repo id>: the revision and model files fitted_on records are the ones the server serves
+    (GET /v1/models, 2.8), not those of the revision the local cache resolves --model to (c.revision, c.files),
+    which may be another one. c.served: what the compared file's identity is checked against when they differ (no
+    snapshot of the server's revision here, its model_files digest). As before: --model that is no repo id (no
+    revision), and a server that serves no cache snapshot (revision null). A server before 2.8 does not report them:
+    the cache's are kept, with a warning."""
+    local = c.revision
+    if not local:
+        return
+    if "revision" not in entry:
+        print(f"warning: the server does not report the revision it serves (basal-serve before 2.8): fitted_on "
+              f"records {local[:12]}, the revision the local cache resolves {a.model} to; if the server runs another "
+              "one, pass it with --revision", file=sys.stderr)
+        return
+    if not entry["revision"]:
+        return
+    c.revision = entry["revision"]
+    c.files = entry.get("model_files") or (c.files if local == c.revision else None)
+    if local != c.revision:
+        c.served = (None, c.files)
+        print(f"warning: the server serves revision {c.revision[:12]} of {c.model}, the local cache resolves "
+              f"{a.model} to {local[:12]}: fitted_on records the server's, and the file compared with is the "
+              f"cache's (--revision {c.revision} compares with the server's own)", file=sys.stderr)
+
+
+def http_context(a):
+    """--url: the running server (it must serve raw probabilities) and the calibration to compare with -> the engine
+    context (base URL, mode, engine text, adapter identity, orders, kind, quant, preset, model, revision, model files,
+    prompt format, baseline and its file)."""
+    import httpx
+    base = a.url.rstrip("/").removesuffix("/v1/systemone").removesuffix("/v1/basal")
+    if not (a.model or a.calibration or a.no_calibration):
+        raise SystemExit("with --url, give --model (its shipped calibration is compared with and kept for small "
+                         "types), --calibration FILE or --no-calibration")
+    try:
+        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(a.api_key))
+        if refused(base, r.status_code, a.api_key):
+            raise SystemExit(f"--url {a.url}: {refused(base, r.status_code, a.api_key)}")
+        entry = uncalibrated(r.json()["models"][0], base)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
+        raise SystemExit(f"--url {a.url}: no basal server answers ({e})") from None
+    c = argparse.Namespace(base=base, mode=a.mode or entry.get("mode"))
+    c.adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
+    c.engine = f"{c.mode} at {base}" + (f" --adapter {c.adapter.split('@')[0]}" if c.adapter else "")
+    c.orders = entry.get("orders")  # the server's option orders (servers before this field: unknown)
+    c.kind, c.quant = MODES.get(c.mode, ("", None, False))[:2]
+    c.preset = entry.get("vllm_preset")  # --mode vllm: the server's preset (servers before 2.2.1: none)
+    md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
+    c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
+    c.files = model_files_id(md, c.kind) if md is not None else None  # (when the cache holds the weights too)
+    c.content = model_content_id(md, c.kind) if md is not None else None  # (a local --model folder: its files)
+    c.served = None
+    if md is not None:  # the revision and model files the server serves (2.8)
+        server_identity(c, entry, a)
+    c.fmt = entry.get("prompt_format") or (model_format(md) if md is not None else 1)
+    # the layout the server reads prompts in (servers before 2.4.1 and canonical ones do not say)
+    a.layout = getattr(a, "layout", None) or entry.get("layout") or (model_layout(md) if md is not None
+                                                                      else "canonical")
+    # without --model the server's name stands in for the model (its --name, or the folder's name with "+adapter"): no
+    # identity to check the compared file against
+    identity = (c.model, c.revision, c.adapter) if md is not None else None
+    c.baseline, c.base_file, c.base_why = compared(md, c.kind, a.calibration, c.quant, c.orders, a.no_calibration,
+                                                   c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served)
+    return c
+
+
+def local_context(a):
+    """The engine in process, as basal-serve starts it without calibration -> (server, engine context as
+    http_context's)."""
+    a.model = a.model or add_engine_args(argparse.ArgumentParser()).get_default("model")  # basal-serve's
+    refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3
+    mode = a.mode or default_mode(a.model, a.revision)
+    srv = Server(argparse.Namespace(**{**vars(a), "mode": mode, "name": None, "calibration": None,
+                                       "no_calibration": True, "log_decisions": None}))
+    c = argparse.Namespace(mode=mode, kind=srv.kind, quant=a.quant or MODES[mode][1], fmt=srv.fmt, orders=srv.orders,
+                           preset=getattr(srv.backend, "preset", None))
+    a.layout = srv.layout  # --layout, else the model's basal.json "layout"
+    c.model, c.revision = model_identity(a.model, srv.md)
+    c.files = model_files_id(srv.md, srv.kind)
+    c.content = model_content_id(srv.md, srv.kind)
+    c.adapter = srv.adapter.identity if srv.adapter else None
+    c.baseline, c.base_file, c.base_why = compared(srv.md, srv.kind, a.calibration, c.quant, c.orders,
+                                                   a.no_calibration, c.preset, a.layout, srv.adapter,
+                                                   identity=(c.model, c.revision, c.adapter), fmt=c.fmt)
+    c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
+        + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
+        + (f" --adapter {srv.adapter.name}" if srv.adapter else "")
+    return srv, c
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    targets, reference, reference_name = options(a)
+    if a.from_rows:
+        return refit(a, targets, reference, reference_name)
+    bodies, decisions, task_bodies, units, small = labelled(a, targets)
+    fitted, c = {}, None  # settle(): the decision rows, the file to serve and the report; c: the engine context
 
     def settle(responses):
         """The decision part: the fit on the decision questions, else the compared calibration kept as it is."""
@@ -1432,56 +2020,29 @@ def main(argv=None):
         if decisions and not rows:
             raise SystemExit("no decisions to fit")
         if rows:
-            cal, report = fit(rows, baseline, targets, a.min_per_type, fmt, a.min_family, reference, a.min_per_set,
-                              a.min_blend, a.conformal)
+            check_keep_engine(check_keep(a.keep_shipped, c.baseline), c.baseline, c.base_file, c.kind, c.quant,
+                              c.preset)
+            cal, report = fit(rows, c.baseline, targets, a.min_per_type, c.fmt, a.min_family, reference, a.min_per_set,
+                              a.min_blend, a.conformal, a.keep_shipped)
             cal["gates"]["ece_reference"] = reference_name
         else:  # task questions only: the temperatures and thresholds of the compared file stay as they are
-            cal, report = {k: v for k, v in baseline.items() if k not in KEPT_OUT}, None
+            cal, report = {k: v for k, v in c.baseline.items() if k not in KEPT_OUT}, None
         fitted.update(rows=rows, failed=failed, cal=cal, report=report)
         return cal
 
     if a.url:
-        import httpx
-        base = a.url.rstrip("/").removesuffix("/v1/systemone").removesuffix("/v1/basal")
-        if not (a.model or a.calibration or a.no_calibration):
-            raise SystemExit("with --url, give --model (its shipped calibration is compared with and kept for small "
-                             "types), --calibration FILE or --no-calibration")
-        try:
-            entry = uncalibrated(httpx.get(base + "/v1/models", timeout=30).json()["models"][0], base)
-        except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
-            raise SystemExit(f"--url {a.url}: no basal server answers ({e})") from None
-        mode = a.mode or entry.get("mode")
-        adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
-        engine = f"{mode} at {base}" + (f" --adapter {adapter.split('@')[0]}" if adapter else "")
-        orders = entry.get("orders")  # the server's option orders (servers before this field: unknown)
-        kind, quant = MODES.get(mode, ("", None, False))[:2]
-        preset = entry.get("vllm_preset")  # --mode vllm: the server's preset (servers before 2.2.1: none)
-        md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
-        model, revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
-        fmt = entry.get("prompt_format") or (model_format(md) if md is not None else 1)
-        # the layout the server reads prompts in (servers before 2.4.1 and canonical ones do not say)
-        a.layout = getattr(a, "layout", None) or entry.get("layout") or (model_layout(md) if md is not None
-                                                                          else "canonical")
-        baseline, base_file = compared(md, kind, a.calibration, quant, orders, a.no_calibration, preset, a.layout)
-        settle(asyncio.run(over_http(base + "/v1/systemone", bodies, a.concurrency)) if bodies else [])
+        c = http_context(a)
+        settle(asyncio.run(over_http(c.base + "/v1/systemone", bodies, a.concurrency, a.api_key)) if bodies else [])
         task_responses = []
     else:
-        a.model = a.model or add_engine_args(argparse.ArgumentParser()).get_default("model")  # basal-serve's
-        refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3
-        mode = a.mode or default_mode(a.model, a.revision)
-        srv = Server(argparse.Namespace(**{**vars(a), "mode": mode, "name": None, "calibration": None,
-                                           "no_calibration": True, "log_decisions": None}))
-        kind, quant, fmt, orders = srv.kind, a.quant or MODES[mode][1], srv.fmt, srv.orders
-        preset = getattr(srv.backend, "preset", None)
-        a.layout = srv.layout  # --layout, else the model's basal.json "layout"
-        baseline, base_file = compared(srv.md, srv.kind, a.calibration, quant, orders, a.no_calibration, preset,
-                                       a.layout, srv.adapter)
-        model, revision = model_identity(a.model, srv.md)
-        engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
-            + (f" --vllm-preset {preset}" if preset not in (None, "default") else "") \
-            + (f" --adapter {srv.adapter.name}" if srv.adapter else "")
-        adapter = srv.adapter.identity if srv.adapter else None
+        srv, c = local_context(a)
         _, task_responses = asyncio.run(two_passes(srv, bodies, task_bodies, a.concurrency, settle))
+    finish(a, c, fitted, targets, small, len(bodies), units, len(task_bodies), task_responses)
+
+
+def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_responses):
+    """After the readouts: the task thresholds, the saved rows, the file's provenance (fitted_on), the report and the
+    file."""
     rows, failed, cal, report = fitted["rows"], fitted["failed"], fitted["cal"], fitted["report"]
     trows, tfailed = task_rows(units, task_responses) if units else ([], [])
     if tfailed:
@@ -1489,7 +2050,7 @@ def main(argv=None):
               file=sys.stderr)
     if units and not trows:
         raise SystemExit("no task decisions to fit")
-    shipped_tasks = baseline.get("task_thresholds") or {}
+    shipped_tasks = c.baseline.get("task_thresholds") or {}
     # the compared file's task thresholds are measured on your data when the answers were served with its temperatures
     task_thr, task_report = fit_tasks(trows, targets, None if rows else shipped_tasks) if trows else ({}, {})
     # a shipped task threshold holds for the shipped temperatures: kept only when this file keeps them too
@@ -1500,37 +2061,46 @@ def main(argv=None):
     if task_report:
         cal["task_gates"] = task_report
     if a.save_rows and rows:
-        head = dict(basal_calibrate_rows=1, fmt=fmt, kind=kind, quant=quant, vllm_preset=preset, model=str(model),
-                    engine=engine, data=Path(a.input).name, requests=len(bodies) - len(failed),
-                    baseline=str(base_file) if baseline else None, orders=orders)
-        head.update(layout=a.layout, adapter=adapter, revision=revision)
+        head = dict(basal_calibrate_rows=1, fmt=c.fmt, kind=c.kind, quant=c.quant, vllm_preset=c.preset,
+                    model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=n_bodies - len(failed),
+                    baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
+        head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
+                    model_content=c.content,
+                    baseline_why=c.base_why if c.baseline else None)  # (its thresholds left out: the refit too)
         with open(a.save_rows, "w", encoding="utf-8") as f:
             for x in [head] + rows:
                 f.write(json.dumps(x, ensure_ascii=False) + "\n")
-    cal["engine"] = engine_name(kind, quant, preset)
-    cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in rows),
-                            requests=len(bodies) - len(failed),
+    cal["engine"] = engine_name(c.kind, c.quant, c.preset)
+    good = clean_rows(rows)[0]
+    cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
+                            requests=n_bodies - len(failed),
                             fit=report["n_fit"] if report else 0, cert=report["n_cert"] if report else 0,
                             per_type={t: r["n"] for t, r in report["types"].items()} if report else {},
-                            multi=sum(r["prim"] == "multi" for r in rows),
-                            date=datetime.date.today().isoformat(), model=model, engine=engine,
+                            multi=sum(r["prim"] == "multi" for r in good),
+                            date=datetime.date.today().isoformat(), model=c.model, engine=c.engine,
                             split="FIT 70% / CERT 30% by group", tool=f"basal-calibrate {__version__}")
-    if revision:
-        cal["fitted_on"]["revision"] = revision
-    if adapter:  # basal-serve applies the file only with this adapter (calibration_mismatch)
-        cal["fitted_on"]["adapter"] = adapter
+    if c.revision:
+        cal["fitted_on"]["revision"] = c.revision
+    if c.revision and c.files:  # basal-serve applies it to another revision with the same model files (model_files)
+        cal["fitted_on"]["model_files"] = c.files
+    if c.content:  # a local folder: matched by its files, not its name (server.identity_mismatch)
+        cal["fitted_on"]["model_content"] = c.content
+    if report and report["kept"]:  # their temperatures and thresholds are the compared file's, not fitted here
+        cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(c.base_file, c.baseline))
+    if c.adapter:  # basal-serve applies the file only with this adapter (calibration_mismatch)
+        cal["fitted_on"]["adapter"] = c.adapter
     if task_report:
         cal["fitted_on"]["tasks"] = {t: e["n"] for t, e in task_report.items()}
-        cal["fitted_on"]["task_requests"] = len(task_bodies) - len(tfailed)
-    if orders is not None:  # basal-serve applies the file only to these orders (or loads CALIBRATION.o<N>.json)
-        cal["fitted_on"]["orders"] = orders
+        cal["fitted_on"]["task_requests"] = n_task_bodies - len(tfailed)
+    if c.orders is not None:  # basal-serve applies the file only to these orders (or loads CALIBRATION.o<N>.json)
+        cal["fitted_on"]["orders"] = c.orders
     if getattr(a, "layout", None) not in (None, "canonical"):  # basal-serve applies it only in this layout (2.4.1)
         cal["fitted_on"]["layout"] = a.layout
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
-    cal["baseline"] = (str(a.calibration or f"{a.model}/{base_file.name}") if baseline else "none") + \
-        (f" ({baseline['source_tag']})" if baseline.get("source_tag") else "")
+    cal["baseline"] = (str(a.calibration or f"{a.model}/{c.base_file.name}") if c.baseline else "none") + \
+        (f" ({c.baseline['source_tag']})" if c.baseline.get("source_tag") else "")
     if not rows:
-        cal["decision_calibration"] = (f"kept from {cal['baseline']} (no decision questions in the input)" if baseline
+        cal["decision_calibration"] = (f"kept from {cal['baseline']} (no decision questions in the input)" if c.baseline
                                        else "none (no decision questions in the input, no calibration to keep)")
     if report:
         print(table(report))
@@ -1544,12 +2114,13 @@ def main(argv=None):
         print("\n--report-only: no file written")
     else:
         Path(a.out).write_text(json.dumps(cal, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"\nwrote {a.out} (calibration file {fmt}, engine {cal['engine']})\n"
-              f"  basal-serve --model {a.model or '<model>'} --mode {mode}"
+        print(f"\nwrote {a.out} (calibration file {c.fmt}, engine {cal['engine']})\n"
+              f"  basal-serve --model {a.model or '<model>'} --mode {c.mode}"
               + (f" --adapter {a.adapter}" if getattr(a, "adapter", None) else "") + f" --calibration {a.out}")
     summary(small + cert_notes(report, task_report, targets))
     if a.strict and report:
         strict_check(report, a.min_family)
+
 
 if __name__ == "__main__":
     main()

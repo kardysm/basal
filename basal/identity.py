@@ -43,7 +43,8 @@ import torch
 
 from .agree import QUESTIONS, build, compare, decisions, orders  # noqa: F401 (shared with basal-agree)
 from .engine import ATTN, GraphBackend, resolve
-from .server import lean_arg, merge_arg
+from .jsonl import read_lines
+from .server import default_orders, lean_arg, merge_arg, nvfp4_args
 from .prompt import model_format
 
 GATE = 0.999
@@ -85,6 +86,8 @@ def main(argv=None):
     ap.add_argument("--model", default="Remek/basal-1.5-4.5B")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
     ap.add_argument("--quant", default=None, choices=["fp8", "nvfp4"])
+    ap.add_argument("--nvfp4-amax", dest="nvfp4_amax", default=None,
+                    help="--quant nvfp4: the calibrated input amax (as basal-serve; default: the model's NVFP4_AMAX.json)")
     ap.add_argument("--no-compile", dest="compile", action="store_false")
     ap.add_argument("--n-single", dest="n_single", type=int, default=200)
     ap.add_argument("--n-multi", dest="n_multi", type=int, default=60)
@@ -122,6 +125,7 @@ def main(argv=None):
         a.reference_attn = a.attn
     md = resolve(a.model)
     fmt = model_format(md)
+    quant_args = nvfp4_args(a, md, a.quant)  # basal-omni in NVFP4: the input amax, as basal-serve reads it
     early = None
     if a.reference_attn:  # the reference engine first: the attention kernel is process-wide and fixed at capture
         if a.against:
@@ -129,12 +133,12 @@ def main(argv=None):
         t0 = time.time()
         early = [GraphBackend(md, a.dtype, a.quant, compile=a.compile, shared=True, warm=a.reference == "plain",
                               attn=a.reference_attn, merge=merge_arg(a.reference_merge or a.merge),
-                              lean=lean_arg(a.reference_lean or a.lean))]
+                              lean=lean_arg(a.reference_lean or a.lean), **quant_args)]
         early.append(round(time.time() - t0, 1))
     t0 = time.time()
     be = None if early else GraphBackend(md, a.dtype, a.quant, compile=a.compile, shared=True, attn=a.attn,
                                          merge=merge_arg(a.merge), lean=lean_arg(a.lean), tree=a.tree,
-                                         gemma_attn=a.gemma_attn)
+                                         gemma_attn=a.gemma_attn, **quant_args)
     if be is not None:
         print(json.dumps(dict(model=a.model, dtype=a.dtype, quant=a.quant, prompt_format=fmt, graphs=len(be.graphs),
                               attention=be.attn, fp8_checkpoint=be.fp8_checkpoint,
@@ -148,7 +152,7 @@ def main(argv=None):
             raise SystemExit(f"--against {a.against}: a different tokenizer")
     qs = None
     if a.questions:
-        qs = [json.loads(x) for x in Path(a.questions).read_text(encoding="utf-8").splitlines() if x.strip()]
+        qs = [json.loads(x) for x in read_lines(a.questions) if x.strip()]
         qs = [q for q in qs if "options" in q and 2 <= len(q["options"]) <= (255 if fmt == 2 else 10)][: a.n_questions]
     single, multi, long = build(ref_be.tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
     rnd = random.Random(a.seed)
@@ -177,7 +181,7 @@ def main(argv=None):
         torch.cuda.empty_cache()
         t0 = time.time()
         be = GraphBackend(md, a.dtype, a.quant, compile=a.compile, shared=True, attn=a.attn, merge=merge_arg(a.merge),
-                          lean=lean_arg(a.lean), tree=a.tree, gemma_attn=a.gemma_attn)
+                          lean=lean_arg(a.lean), tree=a.tree, gemma_attn=a.gemma_attn, **quant_args)
         print(json.dumps(dict(model=a.model, dtype=a.dtype, quant=a.quant, prompt_format=fmt, graphs=len(be.graphs),
                               attention=be.attn, fp8_checkpoint=be.fp8_checkpoint,
                               startup_s=round(time.time() - t0, 1))), flush=True)
@@ -189,8 +193,8 @@ def main(argv=None):
     for name, (groups, per_call, data) in paths.items():
         got = run_path(be, groups, per_call)
         r = dict(path=name, per_call=per_call, **compare(refs[data], got))
-        if data == "single":  # decisions: both orders averaged in the canonical order, as the server answers
-            ref_d, got_d = decisions(refs[data]), decisions(got)
+        if data == "single":  # decisions in the canonical order, as the server answers by default (default_orders)
+            ref_d, got_d = decisions(refs[data], default_orders(None, fmt)), decisions(got, default_orders(None, fmt))
             r["decision_agreement"] = compare(ref_d, got_d)["agreement"]
             if any(real):
                 r["decision_agreement_questions"] = compare([x for x, q in zip(ref_d, real) if q],

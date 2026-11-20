@@ -54,6 +54,21 @@ def test_parse_number(text, integer, value):
     assert parse_number(text, integer) == value
 
 
+def test_parse_number_keeps_integers_exact_and_refuses_overflow():
+    assert parse_number("9007199254740993") == 9007199254740993                  # a float would give ...992
+    assert parse_number("9007199254740993", integer=True) == 9007199254740993
+    assert parse_number("-12 345 678 901 234 567 zł", integer=True) == -12345678901234567
+    assert parse_number("9" * 400, integer=True) is None                        # beyond a float: no value (no 500)
+    assert parse_number("9" * 400 + ".5") is None                               # beyond a float: not a number
+    assert parse_number("9" * 5000) is None                                     # beyond int(): not a number
+    assert parse_number("2.0", integer=True) == 2 and isinstance(parse_number("2.0", integer=True), int)
+    assert parse_number("1 000,50") == 1000.5 and isinstance(parse_number("12"), int)
+    from basal.calibrate import field_correct
+    assert field_correct("integer", 9007199254740993, 9007199254740993)
+    assert not field_correct("integer", 9007199254740993, 9007199254740992)
+    assert not field_correct("number", int("9" * 400), 0.5)
+
+
 def test_schema_leaves():
     schema = {"type": "object", "properties": {
         "number": {"type": "string", "description": "invoice number"},
@@ -205,3 +220,135 @@ def test_task_language_from_state_then_instructions():
     assert none(tasks.expand({"state": "Kot śpi.", "questions": qs})[0]) == [pl, pl]
     assert none(tasks.expand({"state": "The cat sleeps.", "questions": qs})[0]) == [en, pl]
     assert none(tasks.expand({"state": "Kot śpi.", "questions": qs, "lang": "en"})[0]) == [en, en]
+
+
+@pytest.mark.parametrize("integer", [False, True])
+def test_a_number_too_large_for_a_float_is_no_value(integer):
+    """400 digits in an extract number / integer field are float inf, and int(inf) raised OverflowError: the request
+    got a 500. Such a number is no value, as text that is no number."""
+    from basal import tasks
+    assert tasks.parse_number("9" * 400, integer=integer) is None
+    assert tasks.parse_number("12 345", integer=integer) == 12345
+
+
+def test_the_typeset_minus_is_a_minus():
+    """U+2212, the minus of typeset text, was dropped: "−5" read as 5."""
+    assert parse_number("Temperatura: \u22125 stopni") == -5
+    assert parse_number("\u22123,5") == -3.5
+
+
+def test_the_ascii_minus_and_a_plain_number_are_unchanged():
+    assert parse_number("-5") == -5 and parse_number("5") == 5
+
+
+def test_extract_number_after_a_typeset_minus_keeps_its_sign():
+    """An extract answer: the span chosen is the same source text "−5" as before, and its value is now -5 (it was 5).
+    An ASCII "-" was already read."""
+    state = "Stacja: Kraków\nTemperatura: \u22125 °C\nZmiana: -2 °C"
+    want = {"temp": ("Temperatura", "\u22125"), "change": ("Zmiana", "-2")}
+
+    def pref(s, o):
+        q = s.split("<user>")[-1]
+        line_kw, value = want[re.search(r"pola: (\w+)", q).group(1)]
+        if "W której linii" in q:
+            return 9 if line_kw in o else 1
+        return 9 if o == value else 1
+    schema = {"type": "object", "properties": {"temp": {"type": "number"}, "change": {"type": "integer"}}}
+    x = run(FakeServer(by_text(pref)), {"state": state, "questions": {"x": {"type": "extract", "schema": schema}}})
+    x = x["answers"]["x"]
+    assert x["fields"]["temp"]["text"] == "\u22125" and x["data"] == {"temp": -5, "change": -2}
+
+
+def test_extract_field_paths_and_enum_values_keep_their_meaning():
+    from basal.calibrate import field_correct, field_gold, task_units
+    from basal.tasks import _set_path, enum_keys, expand, field_keys
+    dotted = {"type": "object", "properties": {"customer.name": {"type": "string"}, "a": {"type": "string"},
+                                                "a.b": {"type": "string"}}}
+    keys = field_keys(dotted)
+    assert keys == {"customer.name": ("customer.name",), "a": ("a",), "a.b": ("a.b",)}
+    data = {}
+    for path, value in (("customer.name", "Alice"), ("a", "x"), ("a.b", "y")):
+        _set_path(data, keys[path], value)
+    assert data == {"customer.name": "Alice", "a": "x", "a.b": "y"}           # not customer -> name, no TypeError
+    clash = {"type": "object", "properties": {"customer.name": {"type": "string"},
+                                               "customer": {"type": "object", "properties": {"name": {"type": "string"}}}}}
+    with pytest.raises(ValueError, match="two fields have the path 'customer.name'"):
+        expand({"state": "s", "questions": {"e": {"type": "extract", "schema": clash}}})
+    # enum values: 1 and "1" are two options, "__missing__" is a value, not "not stated"
+    assert enum_keys([1, "1", "__missing__", "x", True]) == ["1", '"1"', '"__missing__"', "x", "True"]
+    assert enum_keys(["low", "high"]) == ["low", "high"]                         # the keys as before
+    schema = {"type": "object", "properties": {"v": {"enum": [1, "1", "__missing__"]}}}
+    body, _ = expand({"state": "s", "questions": {"e": {"type": "extract", "schema": schema}}})
+    assert list(body["questions"]["e::f::v"]["criteria"]) == ["1", '"1"', '"__missing__"', "__missing__"]
+    with pytest.raises(ValueError, match="enum values repeat"):
+        enum_keys([1, 1])
+    assert field_gold("v", "enum", schema["properties"]["v"], "1") == "1"
+    assert field_gold("v", "enum", schema["properties"]["v"], 1) == 1
+    assert not field_correct("enum", True, 1) and field_correct("enum", 1, 1)
+    q = {"type": "extract", "schema": {"type": "object", "properties": {"customer.name": {"type": "string"}}}}
+    assert task_units("e", q, {"customer.name": "Alice"}, "Customer: Alice") == [("customer.name", ("string", "Alice"))]
+
+
+@pytest.mark.parametrize("schema", [None, {}, {"type": "string"}, {"type": "integer"}, {"enum": ["a", "b"]}])
+def test_extract_with_a_scalar_or_no_schema_answers_its_root_field(schema):
+    """A scalar schema (or none) is one field at the root, answered under the key "" as before field paths were
+    tuples; their empty tuple failed the answer's assembly with a ValueError (a 500)."""
+    from basal.calibrate import _at
+    from basal.tasks import field_keys
+    q = {"type": "extract"} if schema is None else {"type": "extract", "schema": schema}
+    x = run(FakeServer(by_text(lambda s, o: 1)), {"state": "Invoice FV/12\nTotal: 5", "questions": {"x": q}})
+    assert list(x["answers"]["x"]["data"]) == [""] and list(x["answers"]["x"]["fields"]) == [""]
+    assert field_keys(schema or {}) == {"": ("",)}
+    assert _at({"": 5}, field_keys(schema or {})[""]) == (True, 5)  # basal-calibrate reads the gold at the same key
+
+
+@pytest.mark.parametrize("schema", [
+    {"type": "object", "properties": {"k": {"enum": [f"v{i}" for i in range(20_000)]}}},
+    {"type": "object", "properties": {"k": {"enum": "ab" * 10_000}}},                 # (a string: its characters)
+    {"type": "object", "properties": {f"p{i}": {"type": "boolean"} for i in range(20_000)}},
+])
+def test_a_large_extract_schema_is_read_in_linear_time(schema):
+    """An extract question is expanded in Server.admit, on the event loop, before any limit: the enum values and the
+    fields are read once each (counting each value's text in the list, and a set of the paths built per field, took
+    7-10 s here and froze a server for hours on a 1.2 MB enum)."""
+    import time
+
+    from basal.tasks import expand
+    t = time.perf_counter()
+    try:
+        expand({"state": "s", "questions": {"x": {"type": "extract", "schema": schema}}}, 255)
+    except ValueError:
+        pass  # (a string's repeated characters: refused, 422)
+    assert time.perf_counter() - t < 1.0
+
+
+def test_extract_answers_map_back_to_typed_enum_values():
+    from basal.tasks import expand, finish
+    schema = {"type": "object", "properties": {"v": {"enum": [1, "1", "__missing__"]},
+                                                "tags": {"type": "array", "items": {"enum": [1, "1"]}}}}
+    body = {"state": "s", "questions": {"e": {"type": "extract", "schema": schema}}}
+    expanded, plans = expand(body)
+    def out(choice, selected):
+        return {"answers": {"e::f::v": {"choice": choice, "confidence": 0.8, "probabilities": {
+                    "1": 0.1, '"1"': 0.8, '"__missing__"': 0.05, "__missing__": 0.05}},
+                "e::f::tags": {"selected": selected, "probabilities": {"1": 0.9, '"1"': 0.9}, "set_confidence": 0.81}},
+                "usage": {}}
+    res = finish(out('"1"', ["1", '"1"']), body, plans, {})["answers"]["e"]
+    assert res["data"]["v"] == "1" and isinstance(res["data"]["v"], str)
+    assert res["data"]["tags"] == [1, "1"]
+    res = finish(out('"__missing__"', []), body, plans, {})["answers"]["e"]
+    assert res["data"]["v"] == "__missing__"                            # a value, not "not stated"
+    assert finish(out("__missing__", []), body, plans, {})["answers"]["e"]["data"]["v"] is None
+
+
+def test_parse_number_reads_a_polish_thousands_dot_and_stops_at_a_list():
+    assert parse_number("2.500 zł", lang="pl") == 2500 and parse_number("-1.234", True, "pl") == -1234
+    assert parse_number("2.500", lang="en") == 2.5 and parse_number("3.141") == 3.141   # English: a decimal point
+    assert parse_number("2,5 zł", lang="pl") == 2.5 and parse_number("1.234.567", lang="en") == 1234567
+    assert parse_number("1, 2, 3") == 1 and parse_number("Rok 2024, 10 osób") == 2024    # ", " ends the number
+    assert parse_number("1 234,56 zł") == 1234.56 and parse_number("1,234.56") == 1234.56
+    from basal.calibrate import task_units
+    q = {"type": "extract", "schema": {"type": "object", "properties": {"kwota": {"type": "number"}}}}
+    state = "Faktura na kwotę 2.500 zł do zapłaty w ciągu 14 dni."
+    assert task_units("e", q, {"kwota": "2.500"}, state) == [("kwota", ("number", 2500))]          # read as served
+    assert task_units("e", q, {"kwota": "2.500"}, state, "en") == [("kwota", ("number", 2.5))]

@@ -1,3 +1,1044 @@
+# What is new in basal 2.8.1
+
+Released 15 November 2026. One fix, for the `-FP8` checkpoints: if you serve an `-FP8` model with basal 2.8.0, please
+update. Every other start answers as in 2.8.0, byte for byte (checked on an H100 and on an RTX PRO 6000 Blackwell
+with basal-omni-1.0-mini in `--mode fast`, `--mode eager` and with `--media on`, basal-omni-1.0-mini-FP8,
+basal-omni-pico and basal-2.0-mini-FP8 in `--mode fast`, and basal-2.0-4.5B).
+
+- **The `-FP8` checkpoints are refused by the modes that cannot read them** (`--mode eager`, `mps`, `mlx`, `strix`,
+  `tpu`). basal 2.8.0 loaded an NVIDIA ModelOpt FP8 checkpoint in `--mode eager` and `--mode mps` without its scales
+  and served wrong answers with no error; the log showed only a warning from transformers ("Unknown quantization
+  type, got modelopt"). On basal-omni-1.0-mini-FP8 in `--mode eager`, 24 of 68 answers on a test set kept the top
+  answer of the bf16 model.
+  - **Which checkpoints:** every public `-FP8` repository: basal-omni-1.0-mini-FP8, -ultra-FP8 and -max-FP8,
+    basal-2.0-mini-FP8, -4.5B-FP8 and -max-FP8, and the basal-1.5 and basal-1.0 `-FP8` checkpoints.
+  - **Who got it without asking:** without `--mode`, basal-omni's `-FP8` checkpoints ran in `eager` on every NVIDIA
+    GPU except Hopper (H100, H200) with the `flash_attn_3` package and Blackwell workstation GPUs (RTX PRO 6000,
+    RTX 50xx): for example A100, A10, L4, L40S, RTX 6000 Ada, RTX 30xx and 40xx, and B200. On a machine without a GPU
+    every `-FP8` checkpoint ran in `eager`, and on Apple Silicon without mlx in `mps`.
+  - **Now:** such a start stops at once, before any weights download, with a message naming `--mode fast` (it reads
+    the FP8 layers on a CUDA GPU) or `--mode vllm`, or the bf16 model. Without `--mode`, a machine whose default
+    would be one of those modes stops the same way. The `-NVFP4` checkpoints, which failed to load outside
+    `--mode vllm`, get the same message.
+  - `--mode fast`, `fp8` and `vllm` serve the `-FP8` checkpoints as before, and every other start answers as in 2.8.0 ([#148](https://github.com/rkinas/basal/pull/148)).
+
+# What is new in basal 2.8.0
+
+Released 8 November 2026. Bug fixes and the groundwork for 3.0, with contributions from Dariusz Koryto, Rafal
+Wiktorowicz (NovaraX), Miłosz Kucharski and Marcin Brzeżański. Answers to valid requests are byte-identical to 2.6.0
+(checked on an H100 and on an RTX PRO 6000 Blackwell with basal-omni-1.0-mini in `--mode fast`, `--mode eager` and
+with `--media on`, basal-omni-1.0-mini-FP8, basal-omni-pico and basal-2.0-mini-FP8 in `--mode fast`, and
+basal-2.0-4.5B and basal-omni-1.0-mini with `--state-cache-bits 8`). Two defaults change: the long lane is on
+(`--long-lane auto`) while other requests are in flight, and basal-omni-pico started without `--mode` on an RTX PRO
+6000 Blackwell (SM120) runs `--mode fast`. A request alone on the server is still answered by the main lane, byte for
+byte.
+
+- **Less host work per request** (`basal-serve`; answers unchanged): with `--state-cache-gb`, the state's end in tokens
+  is found from the ids the request's first prompt already has, tokenizing only the state's last line again (2.5.4
+  tokenized the prompt and its prefix whole on every request); the prefix trie of a request's prompts and the CUDA
+  cascade's index arrays are built without Python loops over tokens. CPU: one question over 1.5k tokens with the
+  state cache 3.1 -> 1.75 ms of host time, five over 6k 10.8 -> 4.8 ms; the trie of a 300-sentence compress 17.7 ->
+  8.5 ms. Contributed by Miłosz Kucharski (@Butterski), [#100](https://github.com/rkinas/basal/pull/100).
+- **`--state-cache-bits 8` quantises the layers of one shape together** (`basal-serve`; answers unchanged): a cached
+  state was quantised and every hit dequantised layer by layer, 16-18 kernels per tensor (basal-2.0-4.5B: 3,180
+  operations per store and lookup); the layers of one shape now go through one call per 16 MB, with every layer's
+  codes and scales as before (179 operations for a 1.5k-token state). RTX 4090, basal-2.0-mini, 104 requests: 5.11 ->
+  4.52 s storing their states, 2.64 -> 2.13 s reading them back; answers bit-identical. On an RTX PRO 6000 one store /
+  read of a 1.5k-token basal-2.0-4.5B state takes 1.3 / 0.5 ms instead of 11.3 / 6.4 ms, and a long state's store
+  (30k tokens, or basal-omni's 39k) takes the time and GPU memory it took before. Contributed by Miłosz Kucharski
+  (@Butterski), [#110](https://github.com/rkinas/basal/pull/110).
+- **`basal-calibrate --keep-shipped TYPE`** (`basal-calibrate`): a question type keeps the compared file's temperature
+  and thresholds together instead of being fitted, for a type your labels do not certify at a `max_error` the shipped
+  file did (a fitted file would defer all its answers). The kept thresholds are marked `"kept": "shipped"`, measured
+  on your FIT and CERT split, and listed in `fitted_on.kept_shipped`, with the compared file named in
+  `fitted_on.kept_shipped_from`. The warning for an uncertified type names the option. A kept threshold that your
+  decisions refute is withdrawn, as a fitted one is. A pooled-only threshold (a file without per-type ones) and a file
+  of another engine are refused, and so are the base model's thresholds under `--adapter`, also with `--url` to a
+  server started with `--adapter` and in the `--from-rows` refit of such a run. Contributed by Dariusz Koryto
+  (@dkoryto),
+  [#113](https://github.com/rkinas/basal/pull/113).
+- **Qwen3.5 defaults to `fast` on SM120** with importable FLA. Validated on RTX 5060 Ti 16 GB under native Windows:
+  the synthetic agreement gate passed, and median throughput across three workloads was 2.46x–8.64x Eager. A
+  Qwen3.5 model such as basal-omni-pico started without `--mode` on an SM120 GPU (RTX 50 series, RTX PRO 6000
+  Blackwell) now answers as `--mode fast` does there, no longer as `--mode eager`; a start that gives `--mode`, and
+  every other GPU (sm121 GB10 among them), answers as before. Contributed by Marcin Brzeżański (@marcinbrzezanski),
+  [#114](https://github.com/rkinas/basal/pull/114).
+- **One code readout for every torch engine** (`--mode eager`, `fast`, `fast-exit`, `strix`, `basal-finetune`): the
+  fp32 rows of the option codes, the head's bias and the final logit soft cap once, one masked softmax and one copy
+  to the host. `--mode fast-exit` now applies the soft cap it skipped (its answers on soft-capped models change);
+  eager and graph engine answers are unchanged (eager reads each prompt alone, as before, with one copy to the host). The
+  long-shape warm-up of `--mode fast` runs after the one-forward limit is measured, so it warms the path long
+  requests take. [#138](https://github.com/rkinas/basal/pull/138).
+- **One rule for what a derived model keeps of its source** (`basal-finetune`, `basal-fuse-adapter`,
+  `basal-interpolate`, `basal-export-gguf --systemone`): the tools that write a model with other weights now leave
+  out the same files, those fitted to the source weights (NVFP4 activation scales, evidence head, early-exit heads,
+  thinking folder) and those describing it (model card, manifest, checksums). `basal-fuse-adapter` no longer copies
+  the base model's card and manifest; `basal-interpolate` no longer copies the manifest or half of `exit_heads/`
+  (its thresholds without the heads, which were trained on the source's hidden states). Calibrations as before:
+  dropped by fine-tuning and fusing, kept by interpolation as a starting point.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **TypeScript client: 429, 502 and 504 are retryable** (`basal-client`): `retryable` is also true for HTTP 429, 502
+  and 504, which a proxy or a router in front of `basal-serve` answers.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **TypeScript client: types of rank questions, router fallback answers and the usage block** (`basal-client`):
+  `RankQuestion` / `RankAnswer` (a rank question did not compile); a choice answered by basal-router's `--fallback`
+  is a `FallbackChoiceAnswer` (`answered_by: "fallback"`, `probabilities` and `confidence` may be `null`), so
+  `AnswerOf["choice"]` and `choice()` return `ChoiceAnswer | FallbackChoiceAnswer`; `calibration` may be `"text"`
+  (media); answers may carry the router's `level` and `model`; `usage` is always there (`full.usage.skipped`
+  compiles), `usage.truncated` is the object the server sends (it was declared a boolean), with `usage.media`; the
+  response may carry `fallback`. Code that reads `confidence` of a choice answer as a `number` must now narrow it
+  first (`answered_by !== "fallback"`). [#138](https://github.com/rkinas/basal/pull/138).
+- **TypeScript client: `langOf` as the Python presets' language guess** (`basal-client`): the Python fix for short
+  Polish lines typed without diacritics (#97) was not in the TypeScript client, so `preset("nie dziala logowanie")`
+  was worded in English from TypeScript and in Polish from Python. `langOf` now counts the same signs as
+  `basal.presets.lang_of`; `scripts/ts_presets.py` writes `src/presets.ts` and the shared test fixture (371 language
+  cases, every counted word among them) from `basal/presets.py`, and a Python test fails when they drift.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-run`, `basal-loadtest` and `basal-calibrate --url` work with a server started with `--api-keys`**
+  (`basal-run`, `basal-loadtest`, `basal-calibrate`): they had no way to send a key; `--api-key KEY` (or
+  `BASAL_API_KEY`) is sent as `Authorization: Bearer`, and a missing or refused key stops the tool with a message
+  that says so (it wrote an error per line, ended in a traceback, or reported that no server answers).
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **CI tests uv.lock's versions; a nightly run tests the newest** (CI): the Linux and TypeScript jobs installed the
+  newest dependency versions on every run (macOS used `uv.lock`), so a dependency release could fail a pull request
+  that changed nothing; every gate job now installs `uv.lock`'s versions, and `nightly.yml` tests the newest versions
+  `pyproject.toml` allows every night. [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-bench --identity --quant nvfp4` on basal-omni** (`basal-bench --identity`): the identity gate built the
+  engine without the calibrated input amax, so basal-omni in NVFP4 was refused before the check started. It reads
+  the model folder's `NVFP4_AMAX.json` as basal-serve does, or `--nvfp4-amax FILE`.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-selfcheck --api-key`** (`basal-selfcheck`): the check sent no API key, so against a basal-serve started
+  with `--api-keys` it stopped at its first request with HTTP 401. `--api-key` (default `$BASAL_API_KEY`) is sent as
+  `Authorization: Bearer` with every request, also with `--make-reference`.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **A thought answer keeps the request's contracts** (`basal-serve --think auto`, experimental): readout 2's answer
+  dropped the `abstain` / `answer_set` a question asked for with `max_error` / `coverage` (a confident answer without
+  its safety fields when readout 2 has no calibration); it now carries them under readout 2's calibration (without
+  one: `abstain: true`, the set of every option). `ask_if` now reads the answers after thinking, so a question is
+  skipped by the answer the request gets, not the one before; and a request with images or audio no longer thinks
+  (readout 2 read its text only). [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-router` keeps `ask_if` consistent through the cascade, the blend and the fallback** (`basal-router
+  --escalate`, `--blend`, `--fallback`): a question asked again kept its `ask_if` / `depends_on`, so a replica refused
+  the sub-request when the question it names was not asked again (a 422, and nothing was escalated or blended), and a
+  replaced answer left its gated questions as the first replica had decided them (a child of a parent that changed
+  from `a` to `b` stayed answered under `ask_if: {"parent": ["a"]}`). The questions asked again now go without their
+  gates, and the router applies `ask_if` to the final answers: a question whose gate now fails is `null` and in
+  `usage.skipped`, one whose gate now passes is asked of the first replica and goes through the same levels. When that
+  call fails, the request fails with its status and error, as basal-serve fails a request when one of its engine calls
+  fails. [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-serve --max-body-mb` and `--max-branches`: a request's size is bounded before any work** (`basal-serve`):
+  a request body of any size was read whole and every question and label rendered before a limit applied; a body
+  over `--max-body-mb` (default 256 MiB: the largest media request, 8 items of 20 MB, is about 214 MB in base64) now
+  answers 413 (`PAYLOAD_TOO_LARGE`) before it is read whole, also when it is sent without a length, and a request with
+  more than `--max-branches` branches (default 4,096; a question counts 1, a `multi` question or a tool set one per
+  label, as `usage.branches` counts them) answers 422 before it is rendered. Requests within the defaults are answered
+  as before. [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-router --replica-timeout S`** (`basal-router`): a replica that accepted a request and never answered held
+  the client and the router's in-flight count forever; with `--replica-timeout` such a call ends after S seconds with a
+  504 (an escalation level or a blend model that times out leaves the previous answers, as one that is down). The
+  replica stays in rotation: one slow call says nothing about the next. Off by default, as before; connecting to a
+  replica now fails after 10 s (a 504), and the replica then leaves the rotation until it answers its health check
+  again, instead of waiting for the system's TCP timeout. [#138](https://github.com/rkinas/basal/pull/138).
+- **`act` with `max_error` and no defer action is refused before the run** (`basal-serve`): API.md asks for a `defer`
+  / `human` action (or `defer_action`) with `max_error`, but the request was refused (422, the whole response lost)
+  only when a decision was below its threshold and answered 200 otherwise; it is now refused before the engine runs,
+  whatever the confidence, and so is a `defer_action` that names no row of `costs` (it was returned as the action).
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **`basal-router` serves `POST /v1/decisions`** (`basal-router`): OpenAI SDK clients of the Decisions API got a 404
+  from the router; the route now goes to a replica, routed by the request's `input` as a state is (with the client's
+  key), and its response comes back as the replica gave it. The cascade, the blend and the fallback, which read basal
+  answers, apply to `/v1/systemone` and `/v1/basal` only. [#138](https://github.com/rkinas/basal/pull/138).
+- **The Python client tells a key error and a starting server from the rest** (`basal.client`): a 401 / 403 was a
+  `ServerError`, the 503 of a server still loading its model an `OutOfMemory`, and an OpenAI-style error body
+  (`--error-format openai`, `/v1/decisions`) came back as the text of a dict. They are now `AuthError` (a `ServerError`) and
+  `NotReady` (an `OutOfMemory`, retried the same way), so existing `except` clauses still catch them, and the message
+  is the error's own text (`"<type>: <message>"`). [#138](https://github.com/rkinas/basal/pull/138).
+- **A lone surrogate in a request answers 422** (`basal-serve`): a string with an unpaired `\ud800`-`\udfff` escape
+  (valid JSON, but no Unicode text) in the state, a question name, its instructions or an option failed with HTTP 500
+  from the tokenizer or the answer's UTF-8; it is now refused before the engine runs (400 on `/v1/decisions`), an
+  escaped pair such as an emoji is read as before, and `--ui full` shows such a kept request instead of failing. A
+  lone surrogate in a field the server does not read (an unknown key, an `id`) is refused too: such a request was
+  answered before.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **Every request is admitted before any work** (`basal-serve`): the checks of a request that need no engine work now
+  run in one place before the facts, media decoding, rendering and the queue, for `/v1/systemone`, `/v1/basal`,
+  `/v1/decisions` and the MCP tools alike. A string with a lone surrogate (`"\udead"`) failed in the tokenizer with a
+  500, a NaN or an infinity among a question's options failed the response with a 500 after the engine's run, a
+  `/v1/decisions` body nested several hundred levels deep failed with a 500, and evidence on a `multi` question or
+  on a model without an evidence head was refused only after the run; each now answers 422 (400 on
+  `/v1/decisions`) before it. Task questions (`verify` claims, `extract` fields) count toward `--max-branches` as the
+  questions they expand to, a rank request with an invalid other question runs none of its rank requests, and a
+  wrong `lang` or `layout` is refused before the facts are computed or the media decoded. Objects and arrays may nest
+  256 levels. Valid requests are answered as before. [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-router reads a request once, and never fails on a body it cannot read** (`basal-router`): the router parsed
+  the body again for routing, `--route` and every cascade, blend, fallback and `ask_if` step, and a body nested
+  beyond the JSON parser (`RecursionError`) or a state with a lone surrogate (`"\udead"`) failed in the router with a
+  500. The body is now read once; one it cannot read as a request goes to a replica as it came, whose own 422 the
+  client gets. `--route` names each distinct character of the state once (the same script as before, in a fraction
+  of the time on long states). basal-serve and basal-router share one module of request helpers (`basal/request.py`:
+  the body read, the option texts, the JSON text of a state), and `/v1/systemone` and `/v1/decisions` one handler.
+  Answers and routing are unchanged. [#138](https://github.com/rkinas/basal/pull/138).
+- **The think pass reads the questions as the first readout read them** (`basal-serve --think auto`, experimental):
+  readout 2 rebuilt every question from the request and, with `"facts": "auto"`, computed the facts block a second
+  time (seconds on a long state); it now takes the questions the first readout read, facts included, from the
+  request's own pass. Answers are unchanged. [#138](https://github.com/rkinas/basal/pull/138).
+- **A bounded server under load** (`basal-serve`): requests in flight were unbounded, a request could wait for ever
+  behind a stalled engine, a request whose prompts held gigabytes of text (a long state times thousands of labels and
+  two option orders) was rendered and tokenized whole, and that work held the event loop, so `/health` and every other
+  client waited. Now `--max-requests N` (1,024 by default) answers a request beyond N in flight with 503
+  (`OVERLOADED`, `Retry-After: 1`; the Python client's `NotReady`, retried) before its body is read, and a request
+  admitted keeps its place from the read of its body to its answer;
+  `--request-timeout S` (off by default) answers 504 (`TIMEOUT`) and drops the request's queued work;
+  `--max-prompt-mb` (512 by default) refuses with 422, before anything is rendered, a request whose prompts would
+  hold more text; and the prompts of a request holding over 64 KiB of text are rendered and tokenized in a thread of
+  their own, while the event loop answers. A server decided in process under several event loops (a test, a tool
+  calling `asyncio.run` more than once) no longer waits for ever when a request's preparation yields before its queue
+  entry. Answers are unchanged. [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-router bounds a request body, and `--ui full` the requests it keeps** (`basal-router`, `basal-serve --ui
+  full`): the router read every request body whole, of any size; it now answers 413 (`PAYLOAD_TOO_LARGE`) above
+  `--max-body-mb` (256 MiB by default, basal-serve's limit) before reading it. `--ui full` kept the last 200 requests'
+  bodies and answers whatever their size (200 bodies at the 256 MiB limit are 50 GB); it now keeps at most 256 MiB of
+  them as sent, the oldest dropped first and the newest always kept. It keeps a body's bytes and parses them when the
+  page shows the request: the parsed body could take about 19 times its bytes in memory.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **Engine liveness in `/health` and `/metrics`** (`basal-serve`, `basal-router`): a hung engine call left `/health`
+  at 200, so a router kept sending the replica requests that waited for ever, and `/metrics` gave one total of request
+  time. With `--stall-s S` (off by default) `GET /health` answers 503 `{"status": "stalled"}` while an engine call of
+  the main lane has run longer than S seconds, and basal-router sends that replica nothing until it answers 200
+  again; `/metrics` adds the time requests waited for the engine (`basal_queue_wait_seconds_total`), the time and
+  number of engine calls (`basal_engine_seconds_total`, `basal_engine_calls_total`), and how long the oldest running
+  call and the oldest waiting request have taken so far. [#138](https://github.com/rkinas/basal/pull/138).
+- **Every option basal-serve refuses is refused before the model is downloaded** (`basal-serve`): `--media on`,
+  `--ple-offload on` and `--eager-attn` with a mode that does not take them were refused only after the model was
+  resolved, which downloads its weights; basal-serve's option checks that need no model now run in one function
+  (`serve_options`) before anything is read, and are tested without weights or a GPU.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **`/metrics` tells the client's errors from the server's** (`basal-serve`): `basal_request_errors_total{code=...}`
+  counts the failed requests by error code (`INVALID_REQUEST`, `OVERLOADED`, `TIMEOUT`, `OUT_OF_MEMORY`,
+  `INTERNAL_ERROR`), so an alert on server errors no longer fires on invalid requests.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **The CUDA graph engine's option checks run before the weights are downloaded** (`basal-serve --mode fast`, `fp8`,
+  `int8`, `nvfp4`): a combination the engine refuses for the model (`--compile-scope layer` on basal-omni, a
+  quantisation the model does not take, `--batches compact` without its kernel, ...) was found only after the model's
+  weights were downloaded, with a traceback; basal-serve now runs the engine's checks on the model's configuration
+  first and exits with the reason. [#138](https://github.com/rkinas/basal/pull/138).
+- **Long requests are prepared off the event loop** (`basal-serve`): a request whose prompts hold over 64 KiB of
+  text is rendered and tokenized in a worker thread while the event loop answers other clients and `/health` (the
+  option codes of a long prompt are read at its end since 2.5.4). Answers are unchanged.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-serve warns when a model's own calibration was fitted on another model** (`basal-serve`,
+  `basal-interpolate`): a merged model served the `CALIBRATION*.json` that basal-interpolate copied from a source
+  checkpoint as its own, without a word; a file in the model's folder that basal-interpolate copied (and no
+  basal-calibrate run replaced), or that basal-calibrate fitted on another model or on a revision with other model
+  files (a commit to the card alone keeps it, as for `--calibration`), now gives a start-up warning, and
+  `--strict-calibration` refuses it. The file is still served as it is.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **A loopback server answers only its own host** (`basal-serve`, `basal-router`): a server bound to 127.0.0.1 without
+  `--api-keys` answered any request that reached the port, so a web page could reach it through DNS rebinding (its
+  own name pointed at 127.0.0.1) and read `/ui/request/<id>` or call the decision routes. Such a server now answers
+  only requests whose `Host` names a loopback host and that no other site's page sent, others with 403 before they
+  are read; `--allowed-hosts` widens the list (`*` turns the check off). A reverse proxy on the same machine that
+  keeps the public `Host` (nginx `proxy_set_header Host $host`) needs `--allowed-hosts <that name>`; basal-router,
+  bound to 127.0.0.1 by default, checks the same way. GET and HEAD of `/health` and `/health/` stay open, as with
+  `--api-keys`, for probes that send a host of their own. Servers bound to the network or with `--api-keys` are
+  unchanged. [#138](https://github.com/rkinas/basal/pull/138).
+- **Two kept behaviours are now documented and pinned** (`basal-serve`): a `multi` question whose `min` is above its
+  `max` returns the `min` most probable labels (as since 1.5), and the think pass's second readout reads the
+  canonical prompt layout, as its weights and `CALIBRATION.think.json` were made, also when the first readout serves
+  another layout (said at start-up). [#138](https://github.com/rkinas/basal/pull/138).
+- **`extract` keeps large integers exact** (task type `extract`, all modes): every number went through a float, so
+  9007199254740993 came back as 9007199254740992. Integers are now parsed exactly; a number beyond a float's range is
+  still "not a number" (the field reports the error and is never automated). `basal-calibrate` compares integer fields
+  exactly.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **`extract` keeps property names and enum values apart from its own identifiers** (task type `extract`): a property
+  named `customer.name` came back nested as `customer` → `name` (and `a` next to `a.b` raised an error, HTTP 500);
+  enum values `1` and `"1"` were one option, and a value `"__missing__"` read as "not stated". `data` now follows the
+  property names as given, a schema where a dotted name and a nested object give the same path is refused (422), and
+  enum values that would read the same are keyed by their JSON form and come back with their type. Schemas without
+  such names or values keep their option keys and answers. `basal-calibrate` reads the gold of such fields the same way.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **`extract` reads a Polish thousands dot** (task type `extract`, all modes): "2.500 zł" came back as 2.5 while the
+  helper facts read it as 2500, and the field could still be automated. In a Polish question a single dot before
+  exactly three digits is now a thousands dot (an English question keeps 2.5), and a comma or dot followed by a space
+  ends the number ("1, 2" is 1, not 1.2; "Rok 2024, 10 osób" is 2024, not 2024.1). `basal-calibrate` reads a number
+  given as text in the gold of a field the same way. [#138](https://github.com/rkinas/basal/pull/138).
+- **"N dni temu" helper facts are deduplicated and capped** (`facts: "auto"`): every occurrence added a fact line, so
+  a state repeating "2 dni temu" two hundred times got two hundred identical lines in its prompt. Each N now gives one
+  line, and at most three (`MAX_DURATIONS`, as for durations). A state with more than three such values, or repeated
+  ones, gets a shorter prompt, which can move its probabilities. [#138](https://github.com/rkinas/basal/pull/138).
+- **A threshold the held-out CERT decisions refute is withdrawn** (`basal-calibrate`, decision types and tasks): a
+  threshold certified on FIT was written whatever CERT showed, even 100 errors in 100 accepted CERT decisions. When
+  CERT's errors at the threshold put the one-sided 95% lower bound of the error above the target, the type or task now
+  gets no threshold at that target (`"refuted"` keeps the FIT one, the reason names CERT's errors). A threshold that
+  holds is withdrawn at most 5% of the time; CERT too small to confirm a threshold still only adds a note.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **Decisions whose errors go together count as fewer independent ones in the bound** (`basal-calibrate`, decision
+  types and tasks): the Clopper-Pearson bound counted every claim of a document, or every field of a form, as an
+  independent decision, so a task with 70 FIT documents × 30 claims at a mean error just above the target was
+  certified in 15-20% of runs instead of at most 5%. The correlation of the errors within groups (ICC) is now
+  estimated on FIT and the accepted decisions and errors are divided by the design effect 1 + (m − 1) ICC (5-7% in
+  the same simulations: an approximation, since the ICC is estimated from the same decisions).
+  One decision per group, or errors that do not go together, change nothing; the report gives `icc` and
+  `design_effect` per type and task, and the CERT figures and the CERT refutation use the same discount.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **The long lane is on by default** (basal-serve, the CUDA graph engine: `fast`, `fast-nocompile`, `fp8`, `nvfp4`):
+  `--long-lane` takes `auto` (the new default), `on` and `off`. Without the long lane, one long state made every
+  short request wait for its whole engine call. On a GB10 (basal-2.0-4.5B, 32k-token states every 3 s and two short
+  requests a second), short p50 was 23.4 s instead of 0.33 s with `--long-lane on`. On an RTX PRO 6000 Blackwell
+  (basal-omni-1.0-mini, 60k-token states every 3 s), short p50 went from 3.9 s to 0.17 s. Long requests pay for it:
+  under that stream their p50 went from 3.3 s to 21 s, since the long lane reads one long state at a time,
+  uncompiled and yielding to the short batches. `auto` gives a long request
+  (over `--long-tokens`, 2,048) the long lane only while another request is in flight. A request alone on the
+  server, as every request of a sequential client, is answered by the main lane, so **its answer is the one 2.7
+  gives, byte for byte**. `usage.lane` appears only when a request took the long lane. `auto` has no long lane for
+  two-way models, `--lanes`, `--deterministic`, or Qwen3.5 without `--long-lane-gdn on`. If its engine call fails,
+  its requests and later long ones go to the main lane, and the error is logged once. `--long-lane off` keeps 2.7's
+  behaviour. `--long-lane-gdn on` without `--long-lane on` is accepted now, and refused only with `off`. Reported by
+  Dariusz Koryto (@dkoryto), [#130](https://github.com/rkinas/basal/issues/130) ([#138](https://github.com/rkinas/basal/pull/138)).
+- **basal-run resumes an interrupted run** (`basal-run`): the same command, run again, goes on from `<output>.part`
+  instead of starting again. Its answers are kept and only the lines after them are sent, so a run of tens of hours
+  loses no more than the lines in flight when it stopped. A line cut short by the interruption, and errors written
+  after the last answer, are sent again. `<output>.part.json` records the input file (size and sha256), the options
+  that make the requests (`--preset`, `--lang`, `--early-exit`) and the server's `GET /v1/models`. A `.part` of
+  another input, other options or another server is refused, and `--restart` replaces it. `--concurrency` may differ.
+  Before, the command started again and replaced the `.part` ([#138](https://github.com/rkinas/basal/pull/138)).
+- **basal-run stops when the server stops answering** (`basal-run`): after `--stop-after` (16) lines in a row that
+  the server did not answer (a connection error, or HTTP 502, 503 or 504), the run exits with the reason. Before, it
+  failed every remaining line in seconds and renamed `<output>.part` to `<output>` as if done, so there was nothing
+  to resume. Those lines are not written, so the same command, run once the server is back, goes on from the last
+  answer. Fewer such lines between answers are error lines, as before; `--stop-after 0` keeps the old behaviour ([#138](https://github.com/rkinas/basal/pull/138)).
+- **`GET /health` and `/metrics` show the long lane apart** (basal-serve with a long lane, the default on the CUDA
+  graph engine): `/health` adds `"long": {"running", "queued"}`, the requests whose work is in a long-lane engine
+  call or waiting in its queue, and `/metrics` adds `basal_lane_requests_waiting{lane="main"|"long"}` and
+  `basal_lane_requests_running{lane=...}`. A load balancer can then see the main lane free while only long states
+  run. `running`, `queued`, `basal_requests_waiting` and `basal_requests_running` are unchanged (both lanes
+  together), and a server without a long lane reports nothing new. Suggested by Dariusz Koryto (@dkoryto),
+  [#130](https://github.com/rkinas/basal/issues/130) ([#138](https://github.com/rkinas/basal/pull/138)).
+- **A prepared start reads and writes only its own compile cache** (`--prepared`, the default `auto`). Kernels that
+  torch launches statically kept the paths of the machine that prepared them. A start therefore looked for their
+  autotune results in the builder's Inductor cache (`/tmp/basal-prepare/.cache/...` for the directories shipped with
+  the models), took another cache's picks when they were there, and wrote its own there. Where that directory was
+  absent, the start created it. Where it was read-only, or another user's, the start failed with a `PermissionError`.
+  Those kernels now take the prepared results in the start's own cache, as every other loaded kernel does. The answers
+  are the same; on an RTX PRO 6000 with basal-omni-pico, every start gave the same answers byte for byte, before and
+  after ([#138](https://github.com/rkinas/basal/pull/138)).
+- **Correction to the 2.5.0 release notes:** the items they listed as "Coming in 2.5.1" were not delivered, in 2.5.1
+  or since. These are: certified default thresholds for the ready question sets (the presets' and guards' `act_at` and
+  `review_at` are still hand-picked; with `max_error` they use the served model's own calibration); int8 on Apple
+  M5; the state cache in block FP8 (`--mode fp8` still serves without it); and a fix for the rare HTTP 500 with
+  `--mode fast` and the state cache without the throughput that `--state-cache-lock on` costs (that flag is still the
+  way to avoid it). The docs now describe what holds today.
+  [SERVING.md](SERVING.md#agent-frameworks-and-ready-question-sets-25),
+  [QUANTIZATION.md](QUANTIZATION.md#basal-omni-10-ultra-quantised-at-load-time-25), [#138](https://github.com/rkinas/basal/pull/138).
+- **The decision log tells requests with other media or another language apart, and stays strict JSON**
+  (`--log-decisions`): two requests that differed only in their images or audio (`media`, or the `images` alias), or
+  in `lang`, were logged under the same `request_sha256`. The key now also covers the sha256 of each media item and
+  the language, when the request has them. A NaN or infinite probability was written as the non-standard token
+  `NaN` / `Infinity`, which strict JSON parsers (jq, most libraries) refuse; it is written as null now.
+  **Log format:** a request without media and `lang` keeps the key it had in earlier releases. A request with them
+  gets a new key, so lines of earlier logs for such requests no longer join with new ones by key (the log does not
+  hold the media, so they cannot be re-keyed). [SERVING.md](SERVING.md#serving-modes). Contributed by Rafal
+  Wiktorowicz (NovaraX), [#119](https://github.com/rkinas/basal/pull/119).
+- **A file fitted through a server records the revision the server serves** (`basal-calibrate --url --model`):
+  `GET /v1/models` now reports `revision` (the Hugging Face commit served) and `model_files` (the digest of its model
+  files), null when the model is no cache snapshot. basal-calibrate records them in `fitted_on`. Before, it recorded
+  the revision the local cache resolved `--model` to: a server pinned to an older revision got main's commit, so
+  basal-serve judged the file by the wrong snapshot's files. When the two differ, basal-calibrate warns, and checks the
+  `--calibration` file it compares with against the server's model files. Against a server before 2.8, which does
+  not report them, it records the cache's as before and warns: pass the server's revision with `--revision`.
+  basal-router passes the fields through. [API.md](API.md),
+  [CALIBRATION.md](CALIBRATION.md#which-model-a-file-belongs-to), [#138](https://github.com/rkinas/basal/pull/138).
+- **A rank request that fails stops its other requests** (`rank`, basal-serve): a rank question is screened in one
+  request per `chunk` of candidates, all started at once. When one of them failed (a chunk longer than the context,
+  say), the client got its error, but the others went on being prepared and run for nobody, and every later
+  request waited behind them. Sending such a request again piled up more of that work: with 10,000 candidates in
+  chunks of 1,000 on a small model, the error came after 10 s, then 13 s, then 67 s, and the next client's request
+  timed out. The other requests are now cancelled at the first failure, as for a client that disconnects: their
+  queued work is dropped, and only a preparation already running finishes. Requests that do not fail are answered
+  as before. [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-router answers `GET /health/`** (`basal-router`): `/health/` (and `HEAD /health/`) answered a 307 redirect
+  to `/health`, so a load balancer's probe that does not follow redirects marked the router down. It now gets the
+  answer of `/health`, as basal-serve gives since 2.6.0. [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-calibrate checks its minimums before the readout** (`basal-calibrate`): `--min-family 0` and
+  `--min-blend -1` failed with a traceback after the whole readout, and its results were lost. `--min-family` below 1,
+  and `--min-blend`, `--min-per-type` or `--min-per-set` below 0, now stop the command at once with a message, as
+  `--targets` out of range does. [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-calibrate names an input file it cannot read** (`basal-calibrate`): a missing file, a directory or a binary
+  file given as the labelled input stopped the command with a traceback (`FileNotFoundError`, `IsADirectoryError`,
+  `UnicodeDecodeError`). It now stops with the file's name and what is wrong, as it does for a bad line.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-calibrate reads the compared calibration as basal-serve does** (`basal-calibrate`): a temperature written
+  as text (`"1.2"`, which basal-serve reads since 2.6.0), a `null` thresholds entry or a bad bucket name in the file
+  it compares with made it fail with a traceback after the whole readout, and its results were lost. A temperature
+  given as text is now a number to the fit, a `null` entry is no threshold, and a value basal-serve refuses at
+  start-up stops the command before any readout, with the key named. A compared file of another prompt format than
+  the model's is refused, as basal-serve refuses it: its temperatures were blended in (and, with `--keep-shipped`,
+  kept with its thresholds) although they were fitted on other prompts. [#138](https://github.com/rkinas/basal/pull/138).
+- **A question with far more options than the cap is refused at once** (`basal-serve`): the options of a `choice`,
+  `score`, `act` or `tool` question were read in full before the cap of 255 refused them, in time that grew with
+  the square of their number, on the event loop that answers every client: 32,000 criteria held the server for
+  4.5 s, as many tools for 4.5 s, and as many `act` outcomes for 30 s (their cost matrix was built first). They
+  are now read in linear time, and an `act` question's options are counted before its costs, so such a request
+  gets its 422 at once. [#138](https://github.com/rkinas/basal/pull/138).
+- **`act`'s short-form costs no longer build a cost matrix** (`basal-serve`, `act` with `costs: {"wrong": W, "defer":
+  D}`): each such question became a matrix of its outcomes by its outcomes when the request was read, 1.6 MiB for 255
+  outcomes, so a 1 MiB request of such questions took 417 MiB, and one at the limits about 6.7 GB. The two costs are
+  now kept as they are and the expected costs computed from them, term for term as from the matrix: the answers,
+  `expected_costs` and the action chosen on a tie are byte-identical. The full form (`costs` per action and outcome)
+  is read as before. [#138](https://github.com/rkinas/basal/pull/138).
+- **A calibration file fitted on a local folder is matched by the folder's files** (`basal-calibrate`,
+  `basal-serve --calibration`): a file fitted on a local model folder was matched to the served model by the folder's
+  last name only, so one fitted on `/data/run1/final` was applied to `/data/run2/final`, another checkpoint, with
+  thresholds certified on the first, and refused for a copy of the same weights under another name. basal-calibrate
+  now records `fitted_on.model_content`, a digest of the model files' sizes and sampled content (a few MiB read per
+  file), and basal-serve compares it whenever a side has no Hugging Face revision: the same files match whatever the
+  folder is called, other files do not. A file written before keeps the name match, and when it was fitted on a local
+  folder basal-serve warns that it is matched by that name alone. Files shipped with a model are not affected.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **A calibration file for a format-1 model says its format** (`basal-calibrate`): a file fitted for a prompt-format-1
+  model (basal-1.5 and the other 10-option models) carried no `"prompt"`, so basal-serve took it for a format-2 model,
+  with temperatures and thresholds fitted on other prompts, while it refuses a file 2 for a format-1 model. Files
+  basal-calibrate writes for format 1 now say `"prompt": 1` (as `basal-attach` writes them), and basal-serve refuses
+  them for a format-2 model at start-up. Files without the key, such as those shipped with the basal-1.5 models, are
+  read as before. [#138](https://github.com/rkinas/basal/pull/138).
+- **basal-serve checks a calibration file's thresholds at start-up** (`basal-serve`, `basal-calibrate`): since 2.6.0 a
+  temperature that would break the answers stops the server at start-up with the key named; the other values it
+  reads were not checked. A hand-edited or corrupt thresholds entry, conformal level, fitted fallback threshold or
+  task threshold (a number where an object belongs, a string for a confidence, a value outside 0 to 1) answered 500 at
+  a request with `max_error` or `coverage`, or at `GET /v1/models`. Such a file is now refused at start-up with the
+  key named; a value written as numeric text is read as a number, as a temperature is. Every calibration file
+  published with a basal model passes unchanged, and so do the files basal-calibrate writes. basal-calibrate applies
+  the same check to the file it compares with. [#138](https://github.com/rkinas/basal/pull/138).
+- **A rank list too long for one shared context is answered in chunks** (`basal-serve`, `rank` questions with
+  `"chunk": 0`): a list whose one shared context fits the model's context but would exceed `--max-prompt-mb` (every
+  prompt holds that context) is read in requests of 50 candidates, as a list longer than the context is, instead of
+  being refused with 422. So `basal-navigate`'s defaults work on `basal-serve`'s defaults: its final stage reads the
+  passages it reached in one shared context when it can, and in chunks when that would be too much text ([#138](https://github.com/rkinas/basal/pull/138)).
+- **`basal-calibrate` keeps only the temperatures of a compared file fitted on another model** (`basal-calibrate`):
+  the file it compares with (`--calibration`, the model's or the adapter's file, or for `--from-rows` the one the
+  `--save-rows` run compared with) is checked by `basal-serve`'s rule. Fitted on another model, on a revision with
+  other model files or with another adapter, its temperatures still stand in for the types with too few decisions,
+  but its thresholds and task thresholds are neither compared nor kept: a run with task questions only copied them
+  into the new file, under this model's `fitted_on`. [#138](https://github.com/rkinas/basal/pull/138).
+- **One calibration core in `basal-calibrate`** (`basal-calibrate`): the pooled, per-type and task thresholds are built
+  by one function and floored by one rule (a pooled entry it floors no longer keeps the reason it had no threshold of
+  its own), the automated share is measured as `basal-serve` applies a file, every row is tempered once (a refit no
+  longer recomputes the same probabilities for each target and report), and the rows of the engine and of a
+  `--from-rows` file pass one check. Calibration files are otherwise byte-identical.
+  [#138](https://github.com/rkinas/basal/pull/138).
+- **A calibration file outlives a commit to the model card** (basal-serve `--calibration`): basal-calibrate records
+  `fitted_on.model_files`, the identity of the model's files in the Hugging Face cache (their paths, sizes and blob
+  names, read without opening a file; the card, its images, `SHA256SUMS` and the shipped calibration left out), and
+  basal-serve compares it instead of the revision. Before, a new revision with the same weights, such as a commit that
+  only updates the model card, dropped the file's thresholds and marked every answer `"calibration": "unvalidated"`
+  (`--strict-calibration` refused it). A file fitted before this release records the revision only: it is compared
+  with the fitted revision's snapshot when the cache still holds it, and otherwise the warning says how to keep its
+  thresholds (`--revision <commit>`, or refit). The Hub is not asked. Another model, another adapter and a change to
+  the weights, tokenizer or configuration are caught as before.
+  [CALIBRATION.md](CALIBRATION.md#which-model-a-file-belongs-to), [#138](https://github.com/rkinas/basal/pull/138).
+
+# What is new in basal 2.6.0
+
+Released 7 November 2026. Bug fixes, most of them contributed by Rafal Wiktorowicz (NovaraX), Dariusz Koryto and Grzegorz
+Stark, and our own. Answers to valid requests are byte-identical to 2.5.5 except where a fix below says it changes
+them (checked on an H100 and on an RTX PRO 6000 Blackwell with basal-omni-1.0-mini in `--mode fast` and `--mode
+eager`, basal-omni-1.0-mini-FP8, basal-omni-pico and basal-2.0-mini-FP8 in `--mode fast`). The answers that change:
+a typeset minus in `extract` (#121), the language of a truncated state (#126), amounts written with special spaces
+and rank listings with line breaks (#120), images with transparency, an EXIF orientation or more than 4,096 px a
+side (#120), and the start-to-start answer sets of basal-omni-pico on the RTX PRO 6000 Blackwell and in `--mode
+eager` and of basal-2.0 in `--mode fast`, now one set (#137). New refusals: an animated or multi-page image
+(#120), two short-form `act` inputs (#125), `--targets` below 1e-6 (#116) and a calibration temperature that is not
+a finite number above 0 (#119). A request whose client disconnects is cancelled and answers 499 (#132).
+
+- **`--mode mlx` refuses the state cache for a RoPE that depends on the sequence length** (`--state-cache-gb`,
+  `--prefix-cache`). Cached keys are continued in forwards of other lengths. With a dynamic-NTK RoPE, a state
+  continued from the cache was therefore read with keys rotated for another length. On a small test model past its
+  `max_position_embeddings` this gave probabilities 6e-5 off the uncached ones, which the cache otherwise matches bit
+  for bit. Such a model is now refused at start with a message. The default, linear, llama3, yarn, longrope and
+  Gemma 4's proportional RoPE take the cache as before; every basal model uses one of them, so nothing changes for
+  basal's models. The `--state-cache-gb` help and SERVING.md also say that the cache is shared by all clients: a
+  client can tell from the response time whether a state it guesses is cached. Contributed by Grzegorz Stark
+  (@gstark0), [#50](https://github.com/rkinas/basal/pull/50).
+- **A worked example: helpdesk ticket triage** (`examples/triage/`): the `triage` preset on 300 labelled Polish
+  tickets, a held-out set and a blind safety set, `basal-calibrate` input with the Polish and the English wording, a
+  webhook that routes tickets to queues (an alarm queue first for a risk to people), and a guide in English and Polish
+  with the measured results. Contributed by Dariusz Koryto (@dkoryto), [#96](https://github.com/rkinas/basal/pull/96).
+- **Files saved by Notepad or PowerShell 5 are read** (basal-serve, basal-calibrate, basal-run, basal-bench,
+  basal-agree, basal-selfcheck and the other tools): a calibration, API key, `--reference` or JSONL file saved with a
+  BOM (Notepad) or in UTF-16 (PowerShell 5 `>` and `Out-File`) stopped basal-serve at start-up or failed on its first
+  line. These files are now read in UTF-8 with or without a BOM and in UTF-16 with its BOM. A UTF-8 file without a BOM
+  reads as before, and JSONL input is still split at `\n` only. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#115](https://github.com/rkinas/basal/pull/115), [#123](https://github.com/rkinas/basal/pull/123).
+- **A valid Bearer is accepted next to a stale X-API-Key** (basal-serve `--api-keys`): with both headers sent, the
+  `X-API-Key` won, so a stale one gave a 401 even with a valid `Authorization: Bearer`. A request is now let through
+  when either header holds a valid key. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#115](https://github.com/rkinas/basal/pull/115).
+- **A load balancer's probe of `/health` is open** (basal-serve `--api-keys`): only `GET /health` was open, so
+  `HEAD /health` and `/health/` got a 401 and took the server out of rotation. `GET` and `HEAD` of `/health` and
+  `/health/` are now open; every other route still needs a key. Without `--api-keys`, `GET /health/` answers 200
+  instead of a redirect. Contributed by Rafal Wiktorowicz (NovaraX), [#115](https://github.com/rkinas/basal/pull/115).
+- **basal-calibrate refuses `--targets` below 1e-6**: a tiny `max_error` made the threshold scan very slow, and 1e-17
+  ended in a `ZeroDivisionError`; such a target would need millions of labelled decisions. The parser now asks for
+  targets in [1e-6, 1). A per-bucket temperature of calibration file 2 that sits on the edge of the search is warned
+  about, as a type's already was. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#116](https://github.com/rkinas/basal/pull/116).
+- **`fitted_on` counts the decisions that were fitted** (basal-calibrate, `--from-rows` too): rows left out of the fit
+  (NaN probabilities, a gold that is no option index) were still counted in `fitted_on.decisions` and in the
+  sample-size warning of `--from-rows`; `decisions` is now `fit + cert` again.
+  [#116](https://github.com/rkinas/basal/pull/116).
+- **A gold that is not an option index is no longer scored in silence** (basal-bench, basal-agree): a gold of `true`,
+  `false`, `7`, `-1` or `"B"` was read as an option (`false` as option 0), so basal-bench showed an accuracy of 0.9
+  or 1.0 and basal-agree counted the item as never correct. basal-bench now stops before any engine is loaded and
+  names the file and line of the question; basal-agree leaves such items out of the accuracy and says how many.
+  Contributed by Rafal Wiktorowicz (NovaraX), [#117](https://github.com/rkinas/basal/pull/117).
+- **`basal-loadtest --determinism` sees an answer that vanished under load**: the answers alone and under load were
+  zipped, so a question missing under load was cut away and the request counted as identical. It now counts as the
+  largest change, 1.0. With fewer than 2 x N distinct questions, the run warns that the mixed pass repeats requests of
+  the probe (a weaker test). Contributed by Rafal Wiktorowicz (NovaraX),
+  [#117](https://github.com/rkinas/basal/pull/117).
+- **basal-serve refuses a calibration temperature that would break the answers**: a temperature of 0 or NaN gave
+  NaN probabilities (a 500 or NaN answers), one below 0 inverted the ranking without any error, and infinity gave
+  uniform answers. A hand-edited or corrupt calibration file with such a temperature for a question type now stops
+  basal-serve at start-up with the key named. Files that basal-calibrate writes are unaffected, and a temperature
+  written as a string (`"1.2"`) is read as before. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#119](https://github.com/rkinas/basal/pull/119).
+- **A missing `--api-keys` file is warned about at start-up** (basal-serve): the server started and answered 401 to
+  every request without a hint. It still starts (the file is read again while it runs), and says so on stderr.
+  Contributed by Rafal Wiktorowicz (NovaraX), [#119](https://github.com/rkinas/basal/pull/119).
+- **Amounts written with an NBSP, a thin or another Unicode space are read whole** (`"facts": "auto"`): a space other
+  than the plain one between the digit groups, or before `zł` / `PLN` / `EUR`, cut the amount to its tail or hid it.
+  "1 234,56 zł" with an NBSP got the VAT of 234,56 zł, two totals with thin spaces were compared as "500,00 zł >
+  0,00 zł", and "1 250 000,00 zł" with narrow NBSPs gave "0,00 zł × 1,08". Every space separator of Unicode (Zs: NBSP,
+  the narrow NBSP, the figure, thin, en / em and ideographic spaces) now counts as the plain space does. This changes
+  the facts appended to such a state, and so its answers: they are now the facts of the same text written with plain
+  spaces. A state whose amounts use plain spaces only gets the same facts as before. A long run of digit groups
+  separated by such spaces is still read in linear time. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#120](https://github.com/rkinas/basal/pull/120).
+- **A rank candidate or group name with a line break cannot forge a listing line** (`rank`): the screening list put
+  a candidate's text in raw, so its second line could read as the entry of another candidate ("Passage 1: ...") or
+  as a group line. Each line of a candidate's text after its first is now indented by two spaces. A group name is
+  put on one line, and so is every line break Python knows (`\r`, `\r\n`, `\x0b`, `\x0c`, `\x1c`-`\x1e`, `\x85`,
+  U+2028, U+2029). This changes the screening prompt, and so the scores and the final choice, of every request
+  whose list holds such a text. That covers most multi-line passages, and a text ending in a line break, which is
+  now dropped. Lists of one-line candidates and group names are read as before. Contributed by Rafal Wiktorowicz
+  (NovaraX), [#120](https://github.com/rkinas/basal/pull/120).
+- **A typeset minus keeps its sign** (`extract` number / integer fields): a value written with U+2212 (`−5`, the
+  minus of typeset and word-processed text) lost its sign and was read as 5. It is now -5, as `-5` is. This changes
+  the `value` of such a field (and `data`); the span chosen, its text and offsets, and every probability are as
+  before. basal-calibrate reads such a gold value the same way. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#121](https://github.com/rkinas/basal/pull/121).
+- **`basal-router --gpus` follows your `CUDA_VISIBLE_DEVICES`**: each replica got the `--gpus` entry itself as its
+  `CUDA_VISIBLE_DEVICES`, so with `CUDA_VISIBLE_DEVICES=2,3`, `--gpus 0,1` started the replicas on GPUs 0 and 1,
+  outside your mask. With the variable set, an entry of `--gpus` is now an index of the GPUs it lists (`--gpus 0,1`
+  runs on 2 and 3), as CUDA numbers them, and anything else (an index past the list, a UUID, an empty entry) is
+  refused before a replica starts. Without it, `--gpus` takes the GPUs' own ids, as before. Contributed by Rafal
+  Wiktorowicz (NovaraX), [#121](https://github.com/rkinas/basal/pull/121).
+- **A NaN no longer passes basal-selfcheck, basal-agree or `basal-loadtest --determinism`**: `max()` and the
+  comparisons skip NaN, so an answer or a reference with a NaN probability counted as agreeing (one NaN readout of four
+  gave an agreement of 1.0 and a max |dp| of 0.0), and under load a NaN or `inf - inf` gave a max_abs_diff of nan or
+  0.0. A NaN or infinite probability on either side is now a disagreement with the largest change, 1.0. Contributed
+  by Rafal Wiktorowicz (NovaraX), [#122](https://github.com/rkinas/basal/pull/122).
+- **basal-agree with `--n-single 0`, `--n-multi 0` or `--per-call 0`**: the first two divided by zero after the whole
+  run, and its results were lost; the row now leaves out the measure it has no readouts for. `--per-call 0` is
+  refused with a message before any model is loaded instead of a `ValueError`. Contributed by Rafal Wiktorowicz
+  (NovaraX), [#122](https://github.com/rkinas/basal/pull/122).
+- **A bad line in a question file names its file and line** (basal-bench, basal-loadtest, `basal-bench --order-check`):
+  a line that is not JSON, or JSON that is no object (`5`, `null`), stopped the command with a bare traceback; it now
+  stops with `<file>:<line>` and what is wrong. A text or a list line that held the word "options" was taken as a
+  question and failed later; it is skipped. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#123](https://github.com/rkinas/basal/pull/123).
+- **`--out` in a folder that does not exist is created** (basal-loadtest, basal-bench, basal-agree): the result was
+  lost to a `FileNotFoundError` after the whole run. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#123](https://github.com/rkinas/basal/pull/123).
+- **basal-agree's reference cache**: an empty or relative `XDG_CACHE_HOME` put the cache under the current folder; it
+  is ignored, as the XDG rule says, and the cache goes to `~/.cache`. The cache is written to a temporary file and
+  moved into place, so a kill in the middle of the write no longer leaves a truncated file that failed every later
+  run. Contributed by Rafal Wiktorowicz (NovaraX), [#123](https://github.com/rkinas/basal/pull/123).
+- **`basal-loadtest --determinism` reports `load_errors`**: when the requests mixed in under load failed, the report
+  still said identical N of N; it now counts the mixed-in requests that were not a 200. Contributed by Rafal
+  Wiktorowicz (NovaraX), [#123](https://github.com/rkinas/basal/pull/123).
+- **act's short form refuses what it cannot serve** (`act`, `costs: {"wrong": W, "defer": D}`): an outcome named
+  `defer` next to a defer cost had its row overwritten by the defer row, so answering "defer" and deferring became
+  one action and the decision could be wrong without an error; and a `defer_action` other than `defer` was ignored
+  without a word. Both are now a request error (HTTP 422) that names the problem. Requests without them are answered
+  as before. Contributed by Rafal Wiktorowicz (NovaraX), [#125](https://github.com/rkinas/basal/pull/125).
+- **A truncated state keeps the language of the request** (`--context-overflow truncate`, the default): the questions
+  rebuilt over the cut state took the language of the cut state. A Polish state whose Polish letters were all in the
+  middle that the cut dropped got English option words (`Yes` / `No` for `Tak` / `Nie`) and the English branch text of
+  `multi` and `tool` questions, under the Polish prompt. This changes answers in such a request when it has no `lang`
+  and the question's own text has no Polish letter: `noul` and `act` questions with the default yes / no words, every
+  `multi` label, and `tool` questions (their default question and extra options). They are now read as the same
+  request with `"lang": "pl"`. Requests that are not cut, that give `lang`, or whose kept head and tail still have a
+  Polish letter are answered as before. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#126](https://github.com/rkinas/basal/pull/126).
+- **A request whose client disconnects is cancelled** (basal-serve): a client that timed out or closed its
+  connection left its request to run in full, since uvicorn does not cancel the handler, and a burst of them held the
+  GPU for minutes (48 abandoned 6k-token requests: 74 s on a GB10). POST /v1/systemone, /v1/basal and /v1/decisions
+  now cancel the request as soon as the client is gone: its queued entries never reach the engine (3.8 s, the batch
+  already on the GPU), the reasoning of a think request stops, and it answers 499. A client that stays connected gets
+  its answer as before. Reported and contributed by Dariusz Koryto (@dkoryto),
+  [#129](https://github.com/rkinas/basal/issues/129); [#132](https://github.com/rkinas/basal/pull/132).
+- **A client that leaves while sending its body is no server error** (basal-serve): a connection closed before the
+  request body was complete answered 500 and logged a traceback ("Exception in ASGI application" on POST
+  /v1/systemone and /v1/basal), and /v1/decisions also counted it as a failed request. It now answers 499, as a client
+  that leaves later does, with nothing logged ([#137](https://github.com/rkinas/basal/pull/137)).
+- **A client that disconnects cancels its request behind basal-router and at `/mcp` too** (basal-router,
+  `basal-serve --mcp on`): the router held its connection to the replica until the replica answered, so the
+  replica never saw the client leave and ran the request in full. The router now cancels its own call to the
+  replica, and with it any escalation, blend or fallback call. That closes the connection, and the replica cancels
+  the request in turn: its work still waiting for the engine is dropped. An MCP tool call whose client disconnects
+  is cancelled the same way. Both answer 499, as basal-serve does ([#137](https://github.com/rkinas/basal/pull/137)).
+- **How to tell an old Rosetta environment on a Mac** (docs; `--mode mlx`, `--mode gguf` on a Mac): an environment
+  made earlier with an x86_64 Python keeps its x86_64 packages under the install lines' `--allow-existing`. The
+  interpreter becomes arm64 and basal's own packages are replaced, but any other package stays x86_64 and fails to
+  import. README, INSTALL.md, PORTS.md and GGUF.md now give a one-line check of the environment's wheels, and say to
+  make it once with `--clear` when the check lists any ([#137](https://github.com/rkinas/basal/pull/137)).
+- **basal-omni-pico answers the same at every start on the RTX PRO 6000 Blackwell, and in `--mode eager`** (Qwen3.5
+  models on CUDA): fla's kernel configs were recorded for the H100 only and pinned in `--mode fast` only, so
+  elsewhere fla timed its kernels at every start. Some of their configs time within 0.4% of each other and round
+  differently, so each start could land in another answer set: on an RTX PRO 6000 Blackwell Max-Q, 2.5.5's pico gave
+  3 sets in 6 cold starts in `--mode fast` and 2 sets in 3 starts in `--mode eager`, its default there: probabilities
+  up to 0.019 apart, and one or two of 18 test requests (long compress requests) kept other sentences. basal now
+  ships the configs that GPU picked as well, and `--mode eager` pins them as `--mode fast` does, so every start gives
+  the same answers; `--mode fast` there also starts in 80 s instead of 220 s (nothing timed). This is an intended
+  answer change on that GPU: pico in `--mode fast` now always gives one of 2.5.5's sets, and pico in `--mode eager`
+  one set of its own. On the H100 `--mode eager` takes the recorded configs too, and gave 2.5.5's answers (3 cold
+  starts, and 2 of 2.5.5); `--mode fast` there does not change. On a GPU without a recorded table the first start
+  times the kernels and keeps its picks in `~/.cache/basal/fla/`, and later starts take them, so a restart answers as
+  the first start did. The ready line and `/ui` say `fla configs pinned`, `kept` or `timed` ([#137](https://github.com/rkinas/basal/pull/137)).
+- **basal-2.0 models answer the same at every start in `--mode fast`** (the CUDA graph engine's compiled Llama
+  forward, bf16 and FP8 checkpoints): Inductor timed the block shapes of every pointwise kernel at the first start, and
+  some block shapes of the fused rotary-embedding kernels give other last bits in a few elements. The timings are
+  within noise of each other, so a cold start of basal-2.0-mini on an H100 could keep another shape and land in
+  another answer set (3 sets in 4 starts: probabilities up to 0.021 apart, two long compress requests keeping other
+  sentences); a start given the shapes another start had timed gave that start's answers byte for byte. The compiled
+  Llama functions now take each pointwise kernel's first shape without timing, so every start runs the same kernels.
+  This is an intended answer change for basal-2.0-mini bf16 on the H100: every start now gives the set 2.5.5's starts
+  gave most often (9 of 11). basal-2.0-mini-FP8, basal-omni and basal-omni-pico do not change. A prepared start-up
+  built before this change leaves these kernels to compile at start (the answers do not depend on it).
+  `BASAL_POINTWISE_AUTOTUNE=1` times them as before ([#137](https://github.com/rkinas/basal/pull/137)).
+- **How far concurrent clients go over 3k-token states**
+  ([HARDWARE.md](HARDWARE.md#concurrent-clients-over-3k-token-states-basal-omni)): basal-omni-1.0-mini, -ultra-FP8 and
+  -ultra (bf16) on an RTX PRO 6000 Blackwell, and mini on an H100, `basal-loadtest --synthetic 3000` at 1 to 32
+  clients, with and without `--deterministic`. One 3k-token prefill keeps the GPU busy, so throughput stays flat from
+  one client to 32 on the RTX PRO 6000 and gains 18% by 4–8 clients on the H100; `--deterministic` costs 0–5% at that
+  length. The table comes with the command to measure it on another GPU. Asked by @patrykorwat,
+  [#136](https://github.com/rkinas/basal/issues/136) ([#137](https://github.com/rkinas/basal/pull/137)).
+- **Images are read as they are meant to be seen** (`media`, basal-omni with `--media on`): a transparent image was
+  converted to RGB by dropping its alpha channel, so black text on a transparent background became black on black.
+  It is now composited onto white. A phone photo is now turned as its EXIF orientation says; it was read sideways or
+  upside down. An image larger than 4,096 px a side is now shrunk to 4,096 px (keeping its aspect) before the
+  model's own resize, so 8 images of 50 megapixels no longer hold 1.1 GB per request. An animated GIF, PNG or WebP, or
+  a multi-page TIFF, was read as its first frame without a word, and is now refused (HTTP 422); an MPO phone photo is
+  still read as its photo. These change the answers to transparent images, to images with an EXIF orientation other
+  than the normal one, and to images over 4,096 px a side. Opaque, upright images of at most 4,096 px a side are read
+  as before. Contributed by Rafal Wiktorowicz (NovaraX), [#120](https://github.com/rkinas/basal/pull/120).
+
+# What is new in basal 2.5.5
+
+Released 6 November 2026. Bug fixes, contributed by Rafal Wiktorowicz (NovaraX), and our own. Answers to valid requests
+are byte-identical to 2.5.4 (checked on an H100 with basal-omni-1.0-mini in `--mode fast` and `--mode eager`,
+basal-omni-1.0-mini-FP8, basal-omni-pico and basal-2.0-mini-FP8 in `--mode fast`). Some requests that failed
+now get an answer: media data in wrapped or URL-safe base64 (#120), and an extract number of 309 digits or more
+(#122). `basal-selfcheck` exits 1 in more cases (#118), and `basal-export-gguf` refuses a two-way model unless
+`--one-way` (#134).
+
+- **basal-selfcheck no longer passes a server it barely compared**: a near tie in the reference forgave a flip to
+  any option, even one the reference ranked clearly lower, and now forgives only an option within 0.02 of the
+  reference's top. A question the server left unanswered, or answered without probabilities, is a FAIL; it was
+  skipped. The run FAILs when fewer than half of the requests were compared (the others cut by the context). A
+  200 that is not JSON, or not an answer, is a clean failure instead of a traceback. Contributed by Rafal
+  Wiktorowicz (NovaraX), [#118](https://github.com/rkinas/basal/pull/118).
+- **Media data as base64 tools write it is accepted** (`media`): base64 wrapped every 76 characters (coreutils,
+  MIME), the URL-safe alphabet with or without its padding, and an upper-case `DATA:` scheme were refused with a
+  422. They now decode to the same bytes as the plain form, which decodes as before. Contributed by Rafal
+  Wiktorowicz (NovaraX), [#120](https://github.com/rkinas/basal/pull/120).
+- **The client's API key goes with each request** (`basal.client`): `Basal` and `AsyncBasal` with `api_key` and a
+  shared httpx client (`http=`) wrote the key into that client's headers. Every request made through it, by the
+  caller too and to any host, then carried the key, and a second basal client on it sent the other's key. The key
+  is now a header of each request of the basal client, and the httpx client is left as it was. Contributed by
+  Rafal Wiktorowicz (NovaraX), [#121](https://github.com/rkinas/basal/pull/121).
+- **A reply that is not JSON, or has no answers, is a `ServerError`** (`basal.client`): a 200 with a proxy's HTML
+  page raised a `JSONDecodeError`, and a JSON without `answers` (or with a list there) raised a `KeyError`,
+  `TypeError` or `AttributeError` from `decide`. Both now raise `ServerError` with the status and the first 200
+  characters of the reply, like every other failure. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#121](https://github.com/rkinas/basal/pull/121).
+- **A number too large for a float is no value, not a 500** (`extract` number / integer fields): 309 digits or more
+  in the text were float infinity, and turning that into an integer raised `OverflowError`, so the request failed.
+  Such a number now gives no value, like text that is no number. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#122](https://github.com/rkinas/basal/pull/122).
+- **SIGTERM runs basal-serve's exit handlers** (`kill`, `docker stop`, `systemctl stop`): uvicorn hands SIGTERM back
+  to Python's default action after its shutdown, so no exit handler ran. The vLLM process of think mode outlived the
+  server, and a merged adapter copy stayed in /tmp. basal-serve now runs them and still ends with status -15, as an
+  unhandled SIGTERM does. A program that uses basal as a library keeps its own signal handling. Contributed by Rafal
+  Wiktorowicz (NovaraX), [#123](https://github.com/rkinas/basal/pull/123).
+- **A short engine result no longer leaves a request waiting** (basal-serve): when a backend returned fewer results
+  than the groups of its call, the requests past the end were never answered and their HTTP requests hung. The call
+  now fails as a whole, and each of its requests gets a 500. Contributed by Rafal Wiktorowicz (NovaraX),
+  [#126](https://github.com/rkinas/basal/pull/126).
+- **The macOS install lines take the native arm64 Python** (docs; `--mode mlx`, `--mode gguf` on a Mac):
+  `uv venv --python 3.12` can take an x86_64 Python that runs under Rosetta, where torch has no build and
+  `basal[mlx]` installs no MLX. The Apple Silicon lines of the README, INSTALL.md, PORTS.md and GGUF.md now install
+  and use `cpython-3.12-macos-aarch64-none`, and `uname -m` (`arm64`) tells whether the terminal runs under Rosetta.
+  Reported on Hugging Face by [adamage](https://huggingface.co/adamage),
+  [#128](https://github.com/rkinas/basal/pull/128).
+- **A server error is logged with its traceback** (basal-serve): an HTTP 500 printed only its one line, such as
+  `basal: request failed: TypeError: …`, which hid where the error came from. The line is now followed by the
+  traceback on stderr. The reply is unchanged and never carries the traceback. An invalid request (422 / 400) and
+  out of GPU memory (503) keep their one line. [#134](https://github.com/rkinas/basal/pull/134).
+- **`python -m basal.think rows --concurrency 0` is refused** instead of waiting for ever, as basal-run and
+  basal-calibrate refuse it since 2.5.4. [#134](https://github.com/rkinas/basal/pull/134).
+- **basal-mcp answers a line it cannot read** (the stdio bridge): a JSON-RPC line with a lone surrogate
+  (`"\ud800"`), invalid JSON, or JSON that is not a JSON-RPC message got no reply, so the agent host waited for
+  ever. It now gets a JSON-RPC error: a parse error (-32700), or an invalid request (-32600), with the line's id
+  when it has one. [#134](https://github.com/rkinas/basal/pull/134).
+- **`--fp8-accum full` no longer promises batch-independent answers** (docs): the help said "decisions independent
+  of batching, as --deterministic", but under load the answers still depend on the batch. Only `--deterministic`
+  (one request per forward) makes them independent. The help and SERVING.md say so now.
+  [#134](https://github.com/rkinas/basal/pull/134).
+- **basal-agree caches a GGUF reference by the file, not the path as typed**: `--gguf ./m.gguf` and the same file
+  by its absolute path were two cache entries, and a GGUF re-exported to the same path was answered from the old
+  rows. The key now holds the file's resolved path, size and modification time (`--reference gguf@<file>` too).
+  [#134](https://github.com/rkinas/basal/pull/134).
+- **basal-export-gguf refuses a two-way model unless `--one-way`**: a model trained to read two ways
+  (basal.json `"two_way"`) was exported silently, and llama.cpp then reads it one way (causally), so its answers
+  differ from basal-serve's (61% of the top answers agreed on a two-way model we measured). The export now stops
+  with that cost named. `--one-way` exports it for llama.cpp's reading anyway. The exporter never writes
+  `attention.causal = false`: on Gemma 4, stock llama.cpp would then read the sliding window only, further off still.
+  [#134](https://github.com/rkinas/basal/pull/134).
+- **The `--systemone` template reads Polish written in NFD** (basal-export-gguf): a state or question whose Polish
+  letters are decomposed (`o` + U+0301 for `ó`, as macOS writes text) got the English prompt in llama.cpp and the
+  Polish one in basal-serve, which normalises such text. The template now looks for the decomposed letters too, and
+  the export checks it on NFD probes. A GGUF exported before keeps the old template until it is exported again
+  (`--gguf <file> --systemone`). [#134](https://github.com/rkinas/basal/pull/134).
+- **`basal-run` sends every field of a request line** (`basal-run`): a full-request line was sent with `state`,
+  `questions` and `early_exit` only, so `media`, `images`, `facts`, `lang`, `think`, `detail` and `model` were
+  dropped; it is now sent as it is, without the line's own `id`, `gold`, `group`, `family` and `_` fields. Answers of
+  such lines change: they now answer the request the line holds. [#134](https://github.com/rkinas/basal/pull/134).
+
+# What is new in basal 2.5.4
+
+Released 5 November 2026. Bug fixes, contributed by Rafal Wiktorowicz (NovaraX) and Miłosz Kucharski, and fixes from a
+review of the whole code base. Answers to valid requests are byte-identical to 2.5.3 (checked on an H100 with
+basal-omni-1.0-mini in `--mode fast` and `--mode eager`, basal-omni-1.0-mini-FP8, basal-omni-pico and
+basal-2.0-mini-FP8 in `--mode fast`)
+except in three cases: a request whose text contains the tokenizer's special tokens, which can no longer forge a
+turn (#104); basal-omni on `--mode mps` over a state longer than the sliding window, which now gets
+`--mode eager`'s answers; and `--mode mlx` with the state cache, whose answers no longer depend on what an earlier
+request cached (#127). The prepared start-up directories shipped for 2.5.0 still load (the compiled code
+is the same), from the publishers `BASAL_PREPARED_TRUST` names (default `Remek`). Some requests that were answered
+or failed after the run are now refused with a 422 before it (#103, #127); a `--calibration` file fitted on another
+model keeps only its temperatures, and the presets' `guard()` / `route()` send incomplete or malformed answers to
+review (#127).
+
+- **`basal-loadtest` reports the nearest-rank p95** (`basal-loadtest`): `p95_ms` was one rank too high when 0.95 n is
+  a whole number, with the default `--n-seq 200` the 191st smallest sequential latency instead of the 190th; it now
+  follows the same rule as `basal-bench` (2.5.3, #90). p95 values in the docs measured before are not re-measured.
+  [#99](https://github.com/rkinas/basal/pull/99).
+- **`basal-loadtest`, `basal-calibrate` and `basal-agree` stop failing on inputs they should handle**
+  (`basal-loadtest`, `basal-calibrate`, `basal-agree`): a transport error (timeout, refused connection) in the
+  concurrent phase of `basal-loadtest` is counted in `errors` instead of ending the run without numbers, and `--n-seq
+  0` and `--concurrency` below 1 are refused before the first request; `basal-calibrate --min-per-type 0` and
+  `--min-per-set 0` behave as a minimum of 1, and `--from-rows` on an empty, binary or not JSON file, or with a row
+  that is not a JSON object, exits with a message; the cache of `basal-agree` reference rows includes the gguf file,
+  the Ollama model and URL or the llama-server URL when the chosen `--reference` reads them (the key of the default
+  `eager-fp32` is unchanged, so its cached rows stay valid). [#102](https://github.com/rkinas/basal/pull/102).
+- **`basal-serve` refuses more malformed requests with a 4xx before the GPU run** (`basal-serve`, `--api-keys`): a
+  body nested too deeply answers 422 on `/v1/systemone` and 400 on `/v1/decisions` instead of a 500; an `act` question
+  whose `base` is not `"choice"` or `"noul"` and a `multi` or `tool` question whose `threshold` is NaN, infinite or an
+  integer beyond the largest float answer 422 instead of a 500 after the run; an `--api-keys` file saved with a UTF-8
+  BOM (Notepad, PowerShell 5) is read instead of answering 401 to every request.
+  [#103](https://github.com/rkinas/basal/pull/103).
+- **A request text cannot forge the prompt, and Polish in NFD is Polish** (`basal-serve`, `Basal`, `basal-omni`):
+  special tokens of the model's tokenizer (not its ordinary added tokens, such as the line-break runs of Gemma)
+  written in the state, the question or an option (for example `<|im_end|>`) are broken with a zero-width space, also
+  in requests with images or audio and in the template that `basal-export-gguf --systemone` gives llama.cpp, so they
+  no longer close the user turn and open a forged one; the language of a text in NFD (macOS) is read as the language
+  of its NFC form, and `lang_of` scans the text once (12 ms against 112 ms on 3.9 million English characters).
+  `facts=auto` with a date out of years 1..9999 gives no fact instead of a 500 and runs off the event loop. [#104](https://github.com/rkinas/basal/pull/104).
+- **`basal-prepare` prepares what `basal-serve` runs** (`basal-prepare`, `--prepared auto`): it built the engine with
+  the graph engine's own defaults (padded rows, no template prefix), not basal-serve's (on Hopper: compact rows with
+  the template prefix), so a prepared H100 start still compiled its compact forward cold. It now takes basal-serve's
+  engine flags and builds the engine as basal-serve does; with none, basal-serve's defaults. RTX 4060 Ti,
+  basal-2.0-mini, `--batches compact`, empty compile caches: start-up 613 s cold, 558 s with a 2.5.2-prepared
+  directory, 345 s with one prepared by this version; answers bit-identical. The shipped `prepared/` directories need
+  rebuilding to cover the compact forward. Contributed by Miłosz Kucharski (@Butterski),
+  [#106](https://github.com/rkinas/basal/pull/106).
+- **RTX 4090 measured with basal-2.0**
+  ([HARDWARE.md](HARDWARE.md#rtx-4090-basal-20-in-bf16-its-fp8-checkpoints-and-fp8-mode)): the "FP8 compilation
+  stalled" note was a long start (`--mode fp8`: about 18 minutes on basal 2.5.3); the `-FP8` checkpoints in `--mode
+  fast` give 1.29x (mini) and 1.40x (4.5B) the decisions/s of bf16. Contributed by Miłosz Kucharski (@Butterski),
+  [#111](https://github.com/rkinas/basal/pull/111).
+- **Engine, export and fine-tune fixes** (`basal-serve`, `basal-export-gguf`, `basal-finetune`, `--adapter`):
+  `--prefix-cache on` with a Gemma 4 model whose key / value buffer was shrunk to fit a smaller GPU (`--mode fast`)
+  failed in warm-up or on short requests over a cached prefix: those graphs and batches now stay within the buffer
+  (with the default buffer nothing changes); `--mode fast-exit` refuses an `--early-exit` level missing from the
+  heads' thresholds at start-up (it failed every request), as well as thresholds for layers without an exit head, and
+  releases the key / value buffer it never uses; with `--state-cache-bits 8` or `4` a lookup dequantises only the entry
+  it returns, outside the cache's lock; the fp32 rows of the option codes are kept for the recently used option sets
+  within 64 MB (every set was kept for good); an unreadable `inductor.bin` in a prepared directory no longer skips its
+  fla kernel configs; evidence spans are scored over the band of span ends only (a 32k-token state took 4 GB per score
+  matrix; the same spans), and a state of a few tokens returns no inverted or empty span. `basal-finetune` trains the
+  readout `basal-serve` serves (Gemma's final soft cap once, not twice), refuses models served with other attention
+  masks (two-way, isolated options), trains the decoder's linear layers only (as `--adapter` takes them) and leaves the
+  base model's NVFP4 activation scales out of the merged model; `--adapter` loads bf16 adapters and refuses a merge
+  into integer (quantised) weights instead of writing damaged ones; `basal-export-gguf` writes under a temporary name
+  and renames when complete, so an interrupted export leaves no truncated file; the graph engine reads an NVFP4 amax
+  file wrapped or plain, also from a path. Answers to valid requests do not change.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-attach` refuses an `--out` that overlaps the base model** (`basal-attach`): with `--force`, an `--out` equal
+  to the base's own directory (also through a symlink) replaced the base's files with links to themselves; such an
+  `--out`, one inside the base's directory or one containing it is now refused before anything is written.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **JSONL lines with U+2028, U+2029 or U+0085 in a string are read whole** (`basal-run`, `basal-bench`,
+  `basal-calibrate`, `basal-agree`, `basal-finetune`, `basal-viz`): the readers split lines with `str.splitlines`, which
+  also splits at these separators, so a valid line written with `ensure_ascii=False` (text pasted from a word processor
+  or a PDF) was cut in two; they now split at `\n` only, as `scripts/check_jsonl.py` does.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-run` survives a bad line and streams its output** (`basal-run`): a line that is not JSON, a simple item
+  without options or an answer that cannot be read gets its own `error` instead of ending the run without output;
+  lines are read and answers written as they go (at most a few times `--concurrency` lines held), through
+  `<output>.part`, which an interrupted run leaves with its answers so far; `--output` equal to `--input` (also
+  through a link) is refused instead of replacing the requests. [#127](https://github.com/rkinas/basal/pull/127).
+- **`--concurrency 0` is refused** (`basal-run`, `basal-calibrate`): it made a semaphore that admits nothing, so the
+  run waited for ever. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-loadtest` exits on a question file without simple items** (`basal-loadtest`): a `--questions` file of full
+  requests only, or an empty one, gave no request bodies and the tool spun one CPU at 100% for ever (also with
+  `--determinism`); it now exits with a message before any request. `--n-conc` and `--determinism` below 0 are
+  refused. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-bench`: valid JSON without a memory reading, a message for too few items, the `--identity` status with
+  `python -m`** (`basal-bench`): `--out` wrote `NaN` for `mem_gb` (GGUF, Ollama, llama.cpp and the CPU have no
+  memory tracking), which is not JSON; it is now `null`. Fewer than 6 usable items (5 warm up the latency runs), or
+  `--n` / `--lat-n` below 1, crashed in the timing code; they now exit with a message before an engine is loaded.
+  `python -m basal.bench --identity` (as `make bench` runs it) exited 0 when the gate failed; it now exits 1, as
+  `basal-bench --identity` does. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-navigate build`: Polish k-means topics, and inputs whose files have the same name** (`basal-navigate`):
+  `--clusters K --lang pl` failed in scikit-learn (the Polish stop words were passed as a tuple); two inputs with a
+  file of the same name (`docs1/index.md`, `docs2/index.md`) gave the same page id and the build failed, and now
+  their page ids get the input's folder in front (ids of a build without such a collision are unchanged); the tree
+  written to `-o` inside an input folder is no longer read back as a document by the next build.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **UTF-8 text in the tools, and the format-2 vectors replaced only when complete** (`basal-interpolate`, tools):
+  the interpolation panel builders and run comparison, `basal-interpolate` (tokenizer, config and basal.json) and the
+  figure script opened text without an encoding, which on Windows is the locale's (cp1252: Polish text cannot be
+  written, a tokenizer vocabulary is misread); they open it as UTF-8, and a test checks every text open in these
+  files. `docs/format2_vectors.py` wrote its output in place, so a run that failed left a truncated vectors file; it
+  writes `<out>.part` and replaces the file at the end. [#127](https://github.com/rkinas/basal/pull/127).
+- **TypeScript client: errors while the body is read are `BasalError`s; Node >= 18.17** (`basal-client`): a body
+  that stalled after the headers ended in a raw `DOMException` instead of a `timeout`, and a body that broke off in a
+  generic `Error` instead of a `network` error; the read is now inside the same error boundary (the caller's own
+  abort still passes through). A `timeout` that is not a number of seconds > 0 is refused when the client is made,
+  and a fraction of a millisecond no longer fails in `AbortSignal.timeout`. `engines` says Node >= 18.17, the first
+  18.x with `AbortSignal.any`. [#127](https://github.com/rkinas/basal/pull/127).
+- **The plugin and the TypeScript client carry the release version** (packaging): `.claude-plugin/plugin.json` and
+  `clients/typescript/package.json` still said 2.5.0 in 2.5.3; they now carry the package's version, and a test
+  fails when a release bumps `basal/__init__.py` and `pyproject.toml` without them.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **CI runs the TypeScript client's tests and one Ruff over the whole repository** (CI): a job builds and tests
+  `clients/typescript` (`npm ci`, `npm test` against `basal-serve` on the stub engine), so an API or preset change
+  that breaks the client no longer merges green. pre-commit and CI use the same Ruff (0.15.16) with the rules of
+  `pyproject.toml`, over every Python file and notebook (pre-commit checked 4 rule groups with another version, CI
+  `basal` and `tests` only). [#127](https://github.com/rkinas/basal/pull/127).
+- **`--ui full` with `--api-keys` shows a request only to its own key** (`basal-serve --ui full`): any valid key could
+  read every kept request at `GET /ui/request/<id>` (the ids count up), the text and answer of another client's
+  request included; it now opens for the key that sent the request or an admin key, and another key gets 403. Without
+  `--api-keys` the page stays open, as documented. [#127](https://github.com/rkinas/basal/pull/127).
+- **Think mode answers every request it takes** (`basal-serve --think auto`, experimental): a request with a question
+  that `ask_if` skipped (a `null` answer) failed with a 500, also with `"think": "off"`, and a request with a task
+  (`classify`, `verify`, `compress`, `extract`) or `rank` question was refused with a 422 after the first readout; such
+  questions now keep their answers (tasks and rank never think, as multi questions do not), and the vLLM log file the
+  think server writes is closed when it stops. [#127](https://github.com/rkinas/basal/pull/127).
+- **Audio is read up to the model's window, media work leaves the event loop** (`basal-serve --media on`,
+  basal-omni): a clip was decoded whole before its length was checked, so a few hundred kB of FLAC silence could
+  decode to gigabytes of float32; a clip is now read up to the window (30 s on Gemma 4; one frame more shows it is
+  longer) and refused with the same 422 as before, and a clip of a model without a known window up to 67 million
+  samples (`MAX_AUDIO_SAMPLES`, 256 MB of float32). Images and audio are decoded in a worker thread instead of the
+  event loop, and the engine's media calls run in a thread of their own, so media requests waiting for the engine no
+  longer take the threads text batches need. Answers are unchanged. [#127](https://github.com/rkinas/basal/pull/127).
+- **Cancelled requests cost the engine nothing** (`basal-serve`): a request cancelled while its work waited in the queue
+  (an MCP call cancelled, a caller's timeout) left its queue entries, which the engine still ran; they are now dropped
+  before the engine call (the main lane, `--scheduler` and `--long-lane`), and a request whose entry failed drops its
+  other queued entries too. Work already in the engine finishes as before; answers are unchanged.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **More bad numbers answer 422 before the run** (`basal-serve`): an `act` cost that is NaN, infinite or an integer
+  beyond the largest float (also as text, `"NaN"`, `"1e400"`) gave a 500 after the engine's run, or answers with
+  non-finite expected costs; a `multi` question with more than 256 labels under `objective` `iou` or `f1` gave a 500
+  after the run. Both are now refused with a 422 before it; numbers given as text (`"9"`) are read as before.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **One request, one id and one count** (`basal-serve`, `basal-router`): a body that is not JSON is counted in
+  `basal_requests_total` and `basal_requests_failed_total` (and the `--ui` traffic totals) on `/v1/systemone` and
+  `/v1/basal` too, as it was on `/v1/decisions`; basal-router answers with `x-request-id` and passes the client's
+  `X-Request-Id` (or one it makes) to every replica the request reaches, so the replicas' logs name the request the
+  client knows. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-router --blend` with a weight of 0 on `--replicas`** (`basal-router --blend`): when only one model with a
+  weight above 0 answered, the answer was the first replica's even if its weight was 0 (`--blend-weights 0 1` gave the
+  first model's choice under the second model's name); it is now that model's own answer, and a blend of several
+  models leaves the zero-weight ones out of the answer as well as out of the mean.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-router --route` and `--fallback` read every request as the replicas do** (`basal-router`): `--route`
+  answered a 500 for a state that is a JSON number, list or object (it now reads the state's JSON text, as
+  basal-serve shows it to the model, so such a state routes like the same text would), and `--fallback` sent a
+  question of a request with `images` (the alias of `media`) to the text-only LLM, which never saw the images; such
+  requests now keep the basal answer, as requests with `media` did. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-router`'s `/health` and `/v1/models` follow the pool of ordinary requests** (`basal-router`): `/health`
+  answered 200 while only an `--escalate` or `--blend` replica was ready, though every ordinary request then got a 503,
+  and `/v1/models` gave the first ready replica in URL order, which could be the escalation model; both now read the
+  replicas of `--replicas` / `--gpus` only, and `/health` also gives the ready replicas of every pool (`"pools"`).
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`"facts": "auto"` reads a long state in linear time** (`basal-serve`): the fact extraction rescanned the text
+  per match (a long run of space-separated digit groups, many zł amounts, many percentages without VAT, many exchange
+  rates), so a 40 kB state could take 14 s and a 1 MB state minutes, with the server answering nothing else meanwhile;
+  its time now grows linearly with the state, and a state over 1,000,000 characters with `"facts": "auto"` answers
+  422 (send `"facts": "off"` or a shorter state). The facts themselves are unchanged.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **Gemma 4 on `--mode mps` keeps the sliding window** (`--mode mps`, basal-omni): one mask went through the
+  transformers forward to every layer, so the sliding-window layers read whole states; the engine's own Gemma 4
+  forward now runs there with its masks per layer type, as in `--mode eager`. Answers over states longer than the
+  window change to eager's, and a `compress` request over such a state, which failed with HTTP 500 (the mask did not
+  fit the sliding layers), is answered.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **Prepared kernels from the Hub only for trusted publishers** (`--prepared auto`): compiled kernels are code the
+  compiler cache runs, so the ones a Hugging Face repository ships load only for the owners in
+  `BASAL_PREPARED_TRUST` (comma-separated, `*` for every one; default `Remek`); a local model directory,
+  `--prepared <dir>` and what `basal-prepare` wrote on this machine load as before.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **The Gated DeltaNet convolution's kernel is said and checked** (`--mode fast`, Qwen3.5 models): without
+  flash-linear-attention's `causal_conv1d` the convolution silently ran on torch's `conv1d` (cuDNN), which rounds
+  differently from the fla kernel `--mode fast` was checked with; start-up now warns, and the ready line and `/ui`
+  name the kernel in use. `--batches compact`, which needs fla's kernel, is refused at start-up without it instead of
+  failing at the first request. [#127](https://github.com/rkinas/basal/pull/127).
+- **fla kernels outside the recorded table autotune again** (`--mode fast`, Qwen3.5 models): with the recorded fla
+  configs in use, a kernel the recording never launched was pinned to its first candidate config without timing, a
+  config never measured on that GPU (it may not fit there); only the recorded kernels are pinned now, the others pick
+  their config as fla does without a table. The recorded kernels keep their configs.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **One launch rule for the block-scaled FP8 and int8 GEMMs** (`--mode fp8 --fp8-scaling block`, `--mode int8`): both
+  kernels carried a tile-width override that could never apply, under a comment describing a rule they did not follow;
+  one grid helper now serves both and refuses an output size that is not a multiple of 128 (whose last outputs would
+  have stayed unwritten) instead of launching. Every basal-omni layer is such a multiple: answers are unchanged.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **Less attention work on long TPU prompts** (`--mode tpu`, experimental): the blocked attention of prompts longer
+  than the largest bucket scanned every key block for every query block, also the blocks after the query block's last
+  token, which causality hides from all its queries (about half of the attention work of a long prompt). Each query
+  block now stops at the key block of its last query; the result is bit-identical (JAX on the CPU, fp32 and bf16).
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **basal-finetune's training steps read the codes in fp32** (`basal-finetune`, bf16 / fp16 training): under the
+  training steps' autocast the code readout (the output head's input times the code rows) was a bf16 product, so the
+  loss saw logits rounded to bf16 steps (0.125 at 16-32); it is fp32 now, as `basal-serve` reads them. The accuracy
+  before and after training was already read in fp32. [#127](https://github.com/rkinas/basal/pull/127).
+- **Fused and interpolated models leave out what was fitted to the source weights** (`basal-fuse-adapter`,
+  `basal-interpolate`): a fused checkpoint kept the base model's evidence head, trained on the base model's hidden
+  states (`--adapter` already answered evidence requests with HTTP 422 for that reason), and an interpolated one kept
+  `--meta-from`'s `NVFP4_AMAX.json`, whose activation scales `--mode nvfp4` then read for other weights (values above
+  a stale scale are clipped). Neither is copied now: evidence and `--mode nvfp4` need the model's own files.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`guard()` and `route()` fail closed on incomplete or malformed answers** (Python `basal.presets` and the
+  TypeScript client): both started from pass and looked only at the answers present, so an empty object or a battery
+  without its hazardous checks passed, and a NaN probability passed every threshold comparison. Every question of the
+  battery must now be answered (`expect`: `"input"`, `"output"`, a list of names for a battery of your own, or the
+  built-in battery of the answers by default); a missing, null or malformed answer (a probability that is not a finite
+  number in [0, 1], a severity without level probabilities, with `max_error` an `abstain` that is not true / false) is a
+  review, and `route()` sends such answers to a human. The shared test fixture holds the new cases for both languages.
+  A call that passes a battery of its own without `expect` now gets a review.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **A calibration file of another model no longer certifies decisions** (`basal-serve --calibration`, all modes): a
+  file fitted on another model, revision or adapter only warned at start-up and kept its thresholds, so `max_error`,
+  tasks and answer sets acted on certificates of that model while `GET /v1/models` showed none. It is now kept for its
+  temperatures only, as a file of other option orders: `max_error` defers, tasks report `automated: null`, answer sets
+  hold every option and every answer is marked `"calibration": "unvalidated"` (`--strict-calibration` still refuses
+  it). Two Hugging Face snapshots are compared by their whole repository ID, so `OrgA/basal-x` no longer matches
+  `OrgB/basal-x`; a local copy still matches by its directory name. `basal-calibrate --from-rows` now applies the
+  same orders and layout rule as basal-serve to the file it compares with (it ignored the layout).
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **Certified thresholds come from a true fixed-sequence test** (`basal-calibrate`, decision types and tasks): the scan
+  went on past failing confidence levels until one passed, so a type whose error was just above the target was
+  certified far more often than 5% of the time (seeded simulation, 800 decisions at 5.1% error and a 5% target: 19.6%;
+  at 1.05% and 1%: 9.5%). The levels are now tested from the most confident down and the test stops at the first
+  level that fails (4.3% and 4.5% in the same simulation). The first level tested is set by the counts alone: enough
+  decisions to meet the bound with one error (93 at 5%, 473 at 1%) when the type has at least twice that many, else
+  without an error (59 / 299). A type with errors among its most confident decisions can now get no threshold where it
+  got one before; the reason names the first level tested. The docs no longer say that a temperature keeps the order
+  of choice and score confidences (it does for yes/no only). The scan is fast on large sets: the bound is a binomial
+  tail instead of a bisection, the log-factorial table is no longer copied for every level, and a level that adds no
+  error needs no bound (a type or task with 50,000 decisions took about a minute, now under a second). Each
+  certificate holds for one type at one target error, as the docs now say. Shipped calibration files are unchanged; a
+  refit can certify less. Applied to the basal-omni-1.0 models' own calibration data, the corrected test would not
+  issue 4 of their 18 per-type certificates (basal-omni-1.0-max: yes/no at 1% and score at 5%; basal-omni-1.0-mini:
+  yes/no at 1%; basal-omni-1.0-ultra: score at 5%). The shipped files keep these thresholds: all four still hold on
+  the held-out test data (error rates at or below their targets). [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-calibrate` warns when decisions share a group** (`basal-calibrate`): the Clopper-Pearson bound of a threshold
+  counts every decision as independent, so when a type or task has more FIT decisions than groups (the claims of one
+  document, the fields of one form, several questions about one state) and they share their errors, the certified
+  threshold is optimistic. The report now names the decisions per group of each type and task (`fit_groups` in the
+  report and in `task_gates`), and the docs state the assumption. No threshold changes.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-calibrate` input and rows are checked before the fit** (`basal-calibrate`): a labelled question with
+  `ask_if` / `depends_on` could be answered null and crash the run after the whole inference; such conditions are now
+  dropped (every labelled question is asked) and a missing answer is reported as a failed row. A `"group": null` or
+  `"id": null` no longer puts every such line into one group "None" (one huge FIT or CERT cluster). An integer `gold` of
+  a score question is always the level index, and is refused when a numeric criteria key names another level (it
+  silently picked the key before). Rows with non-finite probabilities or a gold out of range, from the engine or a
+  `--from-rows` file, are left out of the fit and reported; one NaN row made every temperature 0.25 before.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-finetune` keeps a shared group on one side of the split** (`basal-finetune`): a line went with the group of
+  its first question only, so a per-question `group` shared by lines with other first groups (one customer asked about
+  in several records) could land in both the training part and the held-out part, and the calibration fitted on
+  `heldout.jsonl` then saw decisions the model trained on. Lines that share a group on any question now go to the same
+  part; a line that shares no group keeps the side it had. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-selfcheck` sees bucket temperatures** (`basal-selfcheck`): a server was taken as uncalibrated when it
+  reported no per-type temperatures, even with format-2 option-count bucket temperatures in use, so
+  `--make-reference` could write tempered probabilities as the reference. It now checks every temperature, as
+  `basal-calibrate --url` does (all 1.0, or none, is raw). [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-agree` scores decisions in the orders the server answers with** (`basal-agree`, `basal-agree --identity`):
+  the decision agreement and the accuracy averaged both option orders for every model, while `basal-serve` answers
+  prompt-format-2 models in the given order alone by default. Format-2 models are now scored on that order; format-1
+  models keep the average of both. The readout rows and the gate are unchanged.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **A rank question's `prior` must be finite** (`basal-serve`): an infinite weight (`1e999` in JSON, or an integer
+  beyond the largest float) passed the check and the answer failed with HTTP 500 (`inf` scores are no JSON); it now
+  answers 422 as a negative weight does. [#127](https://github.com/rkinas/basal/pull/127).
+- **`/v1/decisions` takes a deeply nested input** (`basal-serve`): an `input` nested a few hundred levels deep (valid
+  JSON) failed with HTTP 500 from a recursive image check; it is now decided like the same state on
+  `/v1/systemone`, and an image part at any depth is still refused with 400.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **An option key that is NaN or infinite answers 422** (`basal-serve`): a `criteria` list of a choice, multi or act
+  question with `NaN` or `1e999` among its keys was decided, then the answer (with that key) failed with HTTP 500
+  because it is no JSON; it is now refused before the engine runs. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-router` passes client errors on instead of failing** (`basal-router`): a state with a lone surrogate
+  (`\ud800`) or a body nested too deeply for the JSON parser made the router answer 500 (hashing the routing key,
+  reading the state), and an API key header with surrounding whitespace (`Authorization: Bearer ` without a token) 502;
+  such requests now reach the replica and get its answer. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-interpolate` takes sharded checkpoints from the Hugging Face cache** (`basal-interpolate`): every shard of a
+  downloaded repository is a link into the cache's `blobs/` folder, and the check that the index names no file outside
+  the model folder followed those links, so any sharded checkpoint given as a repository id (or a snapshot folder) was
+  refused as "outside the model folder". The index's paths are now checked as written (still no absolute path and no
+  `..`). [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-interpolate --meta-from` another checkpoint is checked** (`basal-interpolate`): the merged model takes its
+  config.json and tokenizer.json from `--meta-from`, but only the two interpolated checkpoints were compared, so a third
+  checkpoint with another vocabulary or architecture gave a merged model served with the wrong tokenizer or config. It
+  is now refused before anything is written unless its architecture and vocabulary are the checkpoints'.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-navigate build` checks the title of a JSONL document** (`basal-navigate`): a `"title"` that was not a
+  string (a number, a list) ended the build with a `TypeError` from the parser; the line is now refused with its file
+  and line number, as a document without text is. [#127](https://github.com/rkinas/basal/pull/127).
+- **`basal-router --ui on` no longer shows the credentials of `--route` URLs** (`basal-router`): the page's option
+  list redacts URLs (no user, password, query or fragment), but a `--route SCRIPT=URL[,URL]` value did not parse as a
+  URL, so `user:password@` of its first URL was shown on `/ui/state` (and its other URLs were cut off). Each URL of the
+  value is now redacted on its own. [#127](https://github.com/rkinas/basal/pull/127).
+- **A long first request no longer stalls basal-serve** (`basal-serve`, prompt format 2 most): the token ids of the
+  option codes, computed once per server on its first prompt, were read by tokenizing that whole prompt once per code
+  (255 codes with prompt format 2, 10 with format 1), so a first request with a long state held the event loop: 0.6 s
+  with a 16 KB state, 3-6 s with 64 KB, 1.5-2.5 minutes with 1 MB on basal-2.0 and basal-omni tokenizers, with every
+  other client and `/health` waiting. The codes are now read at the prompt's end, where its tokens are those of the
+  whole prompt (the same ids on every basal tokenizer). Answers are unchanged.
+  [#127](https://github.com/rkinas/basal/pull/127).
+- **With the state cache on, MLX answers no longer depend on what an earlier request cached** (`--mode mlx
+  --state-cache-gb`): a state computed for one request was reused by another request about the same state although
+  it was computed at that request's row counts, so the second request's answers depended on the order of the requests
+  (a 20-option question changed its top answer); such a request now computes its state afresh, and answers match the
+  cache off within MLX's normal batch variation. [#127](https://github.com/rkinas/basal/pull/127).
+
 # What is new in basal 2.5.3
 
 Released 4 November 2026. Bug fixes, contributed by Dariusz Koryto and Rafal Wiktorowicz (NovaraX), and the fix of
@@ -24,7 +1065,7 @@ change what a run gives.
 - **`basal-run --preset` works again** (`basal-run`): in 2.5.0-2.5.2 every line failed with `KeyError: 'q'`, because
   the summary read a preset line (a state only) as a simple line. Contributed by Dariusz Koryto (@dkoryto),
   [#91](https://github.com/rkinas/basal/pull/91).
-- **Batch flags measured on the DGX Spark (GB10)** ([HARDWARE.md](HARDWARE.md#dgx-spark-gb10-batch-flags-with-basal-20)):
+- **Batch flags measured on a Dell Pro Max with GB10** ([HARDWARE.md](HARDWARE.md#dell-pro-max-with-gb10-batch-flags-with-basal-20)):
   bf16 basal-2.0 with PyTorch 2.11 and 2.13; the defaults are the best choice there, and `--batches compact` and the
   format-1 cascade need PyTorch 2.13 on the GB10. Contributed by Dariusz Koryto (@dkoryto),
   [#94](https://github.com/rkinas/basal/pull/94).
@@ -369,8 +1410,8 @@ is new is opt-in unless a line says otherwise.
   answers' error at the 1% target is 0.85%, against 0.81% with the 16-bit cache. 4 bits failed the same check.
 - **basal-omni-1.0-ultra in block FP8 or NVFP4** (opt-in, ultra only): `--mode fp8` quantises ultra's bf16 weights as
   they load (128 x 128 block scales, the first and last 2 layers in bf16): one 80 GB H100 at 1.35x the decisions/s of
-  bf16 and 53 instead of 74 GB at 16 clients; the state cache is off in block FP8 until 2.5.1 (`--state-cache-gb` is
-  not used, with a warning at start-up). `--mode nvfp4` with ultra's calibrated input scales and its own calibration
+  bf16 and 53 instead of 74 GB at 16 clients; the state cache is off in block FP8 (`--state-cache-gb` is not used, with
+  a warning at start-up; announced for 2.5.1, not delivered yet). `--mode nvfp4` with ultra's calibrated input scales and its own calibration
   file: 2.3x bf16's scoring speed on Blackwell, 2.4% of top answers change. Other basal-omni models are refused in both
   modes; they failed the accuracy check. Details in
   [QUANTIZATION.md](QUANTIZATION.md#basal-omni-10-ultra-quantised-at-load-time-25).
@@ -459,7 +1500,7 @@ is new is opt-in unless a line says otherwise.
   request). Present since 2.3.1. `--state-cache-lock on` (opt-in) removes it at a cost: on one H100
   (basal-omni-1.0-max, 8 clients, 8,740 requests) 0 failed instead of 1, but 8.19 instead of 8.88 requests/s (-8%) and
   a p50 of 630 instead of 577 ms; the top answers agreed with the uncached ones as without it (99.24% vs 99.25%). A fix
-  without that cost is planned for 2.5.1.
+  without that cost was announced for 2.5.1 and is not delivered yet: `--state-cache-lock on` is the way to avoid it.
 
 # What is new in basal 2.4.1
 

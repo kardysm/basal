@@ -21,7 +21,7 @@ readout, and changes three things:
 
 The layers are transformers' own modules (projections, norms, MLP, rotary embedding); the Gated DeltaNet kernel is fla's
 (flash-linear-attention), as in the eager reference. Not here (refused before loading, with what to use instead): fp8 /
-nvfp4, compact rows, the prefix cache, template prefixes, --readout-layer on, --lean, the long lane.
+nvfp4.
 - **State cache** (--state-cache-gb, 2.5): a request cut at its state boundary keeps its root as a full-state checkpoint:
   the attention layers' keys and values of the state and, per Gated DeltaNet layer, the recurrent state and convolution
   tail after its last token. A later request with the same state copies them where pass 1 would have written them and
@@ -34,6 +34,8 @@ import functools
 import inspect
 import json
 import os
+import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -42,12 +44,16 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import adapter as adapter_module
+from .blockquant import fuse
 from .engine import (GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention, compact_refused,
-                     graph_memory_bytes, persist_compile_cache, set_attention, torch_varlen_available)
+                     graph_memory_bytes, modelopt_refused, persist_compile_cache, set_attention,
+                     torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
 GDN_LAYERS = {"linear_attention", "full_attention"}
+# the CUDA capabilities on which a Qwen3.5 model without --mode gets fast (with fla): where its gate passed
+ACCELERATED_ARCHITECTURES = {(9, 0), (12, 0)}
 
 
 def _decoder_config(model_dir, strict=False):
@@ -84,7 +90,9 @@ def fla_rule():
 def refused(quant=None, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
             readout_layer="off", template="off", device=True):
     """Why GDNGraphBackend cannot serve a Qwen3.5 model with these settings (None: it can), before anything is loaded.
-    device: also check for a CUDA GPU and fla (the server checks the settings before the download, the engine both).
+    Only quantisation is refused: the state cache, the prefix cache, compact rows, template prefixes and the long lane
+    run since 2.5 (their arguments stay for the callers). device: also check for a CUDA GPU and fla (the server checks
+    the settings before the download, the engine both).
     --lean / --tree flex change nothing here, as for basal-omni's Gemma 4 forward: Qwen35Graph is lean already (one
     compiled function per layer kind, called with each layer's weights), and its pass 2 has no trie mask (one row per
     leaf)."""
@@ -100,9 +108,11 @@ def refused(quant=None, state_cache_gb=0, prefix=False, batches="default", lean=
 
 
 def default_fast():
-    """Whether a Qwen3.5 model gets --mode fast without --mode: on the GPU class its gate passed (Hopper, H100, 23 Oct)
-    with fla installed; eager elsewhere until another GPU class passes it."""
-    return (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9 and fla_rule() is not None)
+    """Whether a Qwen3.5 model gets --mode fast without --mode: on a capability of ACCELERATED_ARCHITECTURES with fla
+    importable. Checked on H100 (sm90) and RTX 5060 Ti (sm120); other capabilities (sm121, GB10, among them) get
+    eager."""
+    return (torch.cuda.is_available() and torch.cuda.get_device_capability() in ACCELERATED_ARCHITECTURES
+            and fla_rule() is not None)
 
 
 def _rms(x, w, eps):
@@ -166,6 +176,18 @@ def fla_conv1d():
     except Exception:
         return None
     return causal_conv1d
+
+
+def conv_kernel(cuda):
+    """The Gated DeltaNet convolution's kernel -> (fla's causal_conv1d or None, its name): on CUDA fla's where this fla
+    has it, else torch's conv1d (_conv; cuDNN on CUDA). torch's rounds differently (SiLU on the bf16 output, not in fp32
+    before the rounding) from fla's, the one --mode fast was checked with: on CUDA that fallback is said on stderr."""
+    conv = fla_conv1d() if cuda else None
+    if cuda and conv is None:
+        print("basal: warning: this flash-linear-attention has no causal_conv1d (fla.modules.conv.causal_conv1d): the "
+              "Gated DeltaNet convolution runs on torch's conv1d (cuDNN), which rounds differently from fla's kernel "
+              "--mode fast was checked with (flash-linear-attention 0.5.2)", file=sys.stderr, flush=True)
+    return conv, "fla causal_conv1d" if conv is not None else "torch conv1d"
 
 
 def fla_varlen():
@@ -239,10 +261,15 @@ def _varlen_sdpa(q, k, v, cu, scale, layer=0, impl=None):
 
 # fla's Triton kernels pick their launch config by timing the candidates at the first launch of every shape key
 # (triton.autotune), so two starts of the server could pick different configs, round differently and give different
-# probabilities (and a new shape stalled a request while it was timed). FLA_CONFIGS holds the configs an H100 picked for
-# the keys basal's pass shapes use (fla_record): with it every fla kernel takes the recorded config of its key, and
-# its most common one for any other key, without timing. Only on the GPU and fla version it was recorded with.
+# probabilities (and a new shape stalled a request while it was timed). FLA_CONFIGS holds, per GPU, the configs that GPU
+# picked for the keys basal's pass shapes use (fla_record; the H100 80 GB and the RTX PRO 6000 Blackwell): with its
+# GPU's table every recorded fla kernel takes the recorded config of its key, and its most common one for any other
+# key, without timing (a kernel not in the table autotunes as before). Only on the GPU and fla version a table was
+# recorded with; on any other GPU the first start times them and keeps its picks for the next starts (fla_pin).
+# (On the RTX PRO 6000 Blackwell the three configs of chunk_fwd_kernel_o timed within 0.4% of each other, and its BK
+# 64 and 128 give other probabilities: before its table, pico's cold starts there landed in one of three answer sets.)
 FLA_CONFIGS = Path(__file__).parent / "fla_configs.json"
+FLA_PINNED = None  # what fla_pin did in this process: "pinned" (a recorded table), "kept" (an earlier start's), "timed"
 
 
 def _fla_autotuners():
@@ -271,20 +298,26 @@ def _config_dict(c):
                 maxnreg=c.maxnreg)
 
 
-def fla_record(path):
-    """Write the configs fla's autotuners picked so far (after a warm-up of every pass shape) as FLA_CONFIGS."""
+def _table(tuners):
+    """The configs these autotuners picked so far, as one table of this GPU (the format fla_record writes)."""
     import fla
     from collections import Counter
     kernels = {}
-    for name, t in sorted(_fla_autotuners().items()):
+    for name, t in sorted(tuners.items()):
         # (a key value JSON cannot hold is written as its str: that key then gets the kernel's default when pinned)
         entries = [json.loads(json.dumps([list(k), _config_dict(c)], default=str)) for k, c in t.cache.items()]
         if entries:
             common = Counter(json.dumps(c, sort_keys=True) for _, c in entries).most_common(1)[0][0]
             kernels[name] = dict(default=json.loads(common), keys=entries)
-    Path(path).write_text(json.dumps(dict(gpu=torch.cuda.get_device_name(), fla=fla.__version__, kernels=kernels),
-                                     indent=1, sort_keys=True))
-    return len(kernels)
+    return dict(gpu=torch.cuda.get_device_name(), fla=fla.__version__, kernels=kernels)
+
+
+def fla_record(path):
+    """Write the configs fla's autotuners picked so far (after a warm-up of every pass shape) as one table of this GPU
+    (FLA_CONFIGS lists one per GPU; a prepared directory holds one)."""
+    table = _table(_fla_autotuners())
+    Path(path).write_text(json.dumps(table, indent=1, sort_keys=True), encoding="utf-8")
+    return len(table["kernels"])
 
 
 class _PinnedCache(dict):
@@ -301,29 +334,99 @@ class _PinnedCache(dict):
         return self.default
 
 
-def fla_pin(path=None):
-    """Give fla's autotuners the recorded configs (see FLA_CONFIGS; a prepared start-up's own table replaces it,
-    prepared.load) -> the number of kernels pinned, 0 when the table is for another GPU or fla version (they autotune
-    as before), or missing. BASAL_FLA_PIN=0 turns it off."""
-    path = path or FLA_CONFIGS
-    if os.environ.get("BASAL_FLA_PIN", "1") != "1" or not Path(path).exists() or not torch.cuda.is_available():
-        return 0
+def fla_tables(path):
+    """The tables of an fla configs file: one table (fla_record's; a prepared directory's) or a list of them, one per
+    GPU (the shipped FLA_CONFIGS)."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return data if isinstance(data, list) else [data]
+
+
+def kept_fla_configs():
+    """Where a GPU without a recorded table keeps its first start's fla picks: ~/.cache/basal/fla/<GPU>-<fla>.json
+    (None without a home directory)."""
     import fla
-    from triton.runtime.autotuner import Config
-    table = json.loads(Path(path).read_text())
-    if table.get("gpu") != torch.cuda.get_device_name() or table.get("fla") != fla.__version__:
+    try:
+        home = Path.home()
+    except (RuntimeError, KeyError):  # no home directory (RuntimeError), no account (KeyError)
+        return None
+    gpu = re.sub(r"[^0-9A-Za-z]+", "_", torch.cuda.get_device_name()).strip("_")
+    return home / ".cache" / "basal" / "fla" / f"{gpu}-{fla.__version__}.json"
+
+
+def _keep(tuner, tuners, path):
+    """After tuner times a new key, write every autotuner's picks to path (a temporary file renamed over it: never a
+    half-written table), so the next start takes them (fla_pin). A failed write leaves the start as it is."""
+    run = tuner.run
+
+    def kept(*args, **kwargs):
+        n = len(tuner.cache)
+        out = run(*args, **kwargs)
+        if len(tuner.cache) != n:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(_table(tuners), indent=1, sort_keys=True), encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                pass
+        return out
+    tuner.run = kept
+
+
+def _this_gpu(tables):
+    """The table of this GPU and fla version among tables, None if there is none."""
+    import fla
+    gpu = torch.cuda.get_device_name()
+    return next((t for t in tables if t.get("gpu") == gpu and t.get("fla") == fla.__version__), None)
+
+
+def fla_pin(path=None):
+    """Give fla's autotuners the recorded configs of this GPU (see FLA_CONFIGS; a prepared start-up's own table replaces
+    it, prepared.load) -> the number of kernels pinned (FLA_PINNED says from where). Only the kernels in the table are
+    pinned: a kernel the recording never launched has no measured config (its first candidate may not even fit the
+    GPU), so it autotunes as without a table. A GPU without a recorded table takes the picks an earlier start on this
+    machine kept (kept_fla_configs); the kernels still timed keep theirs there for the next start, so a restart answers
+    as the first start did (they were timed anew at every start: another restart could round differently). Triton's
+    own autotune cache cannot do this: its directory follows TRITON_CACHE_DIR, which Inductor sets only in a start
+    that compiles, so the first restart looked elsewhere and timed again. BASAL_FLA_PIN=0 turns it all off."""
+    global FLA_PINNED
+    path = path or FLA_CONFIGS
+    if os.environ.get("BASAL_FLA_PIN", "1") != "1" or not torch.cuda.is_available():
         return 0
+    from triton.runtime.autotuner import Config
+    table = _this_gpu(fla_tables(path)) if Path(path).exists() else None
+    keep = None
+    if table is None:
+        keep = kept_fla_configs()
+        if keep is not None and keep.exists():
+            try:
+                table = _this_gpu(fla_tables(keep))
+            except (OSError, ValueError):  # a broken file: timed again, and written anew
+                table = None
     n = 0
-    for name, t in _fla_autotuners().items():
-        e = table["kernels"].get(name)
+    def cfg(d):
+        return Config(d["kwargs"], num_warps=d["num_warps"], num_stages=d["num_stages"], num_ctas=d["num_ctas"],
+                      maxnreg=d["maxnreg"])
+    tuners = _fla_autotuners()
+    for name, t in tuners.items():
+        e = (table or {}).get("kernels", {}).get(name)
         if e is not None:
-            cfg = lambda d: Config(d["kwargs"], num_warps=d["num_warps"], num_stages=d["num_stages"],  # noqa: E731
-                                   num_ctas=d["num_ctas"], maxnreg=d["maxnreg"])
             t.cache = _PinnedCache({tuple(k): cfg(c) for k, c in e["keys"]}, cfg(e["default"]))
-        else:  # a kernel basal's passes never launched: its first candidate, so it is not timed either
-            t.cache = _PinnedCache({}, t.configs[0])
-        n += 1
+            n += 1
+        elif keep is not None:
+            _keep(t, tuners, keep)
+    FLA_PINNED = "timed" if not n else "kept" if keep is not None else "pinned"
     return n
+
+
+def eager_fla_configs(model_dir):
+    """--mode eager on CUDA: transformers runs a Qwen3.5 model's Gated DeltaNet layers on fla's kernels when fla is
+    installed, timed at their first launch as in the graph engine, so they get the same pinning (fla_pin) -> what it
+    did (FLA_PINNED: the start-up line), None for any other model or without fla."""
+    if not is_gdn(model_dir) or fla_rule() is None:
+        return None
+    fla_pin()
+    return FLA_PINNED
 
 
 def _gdn_out(h, o, z, gw, out_w, eps):
@@ -363,16 +466,6 @@ def _att_out(h, o, gate, o_w):
     return h + F.linear(o.transpose(1, 2).reshape(b, T, -1) * torch.sigmoid(gate), o_w)
 
 
-def _merged(mods):
-    """One weight for several Linear layers of one input (no bias), the layers' weights then views of it (no copy kept
-    beside them, and the transformers forward reads the same values) -> (weight, output sizes)."""
-    w = torch.cat([m.weight.detach() for m in mods])
-    sizes = [m.weight.shape[0] for m in mods]
-    for m, part in zip(mods, w.split(sizes)):
-        m.weight = torch.nn.Parameter(part, requires_grad=False)
-    return w, sizes
-
-
 class Qwen35Graph:
     """The forward of a Qwen3.5 decoder for GDNGraphBackend, layer by layer as transformers' Qwen3_5DecoderLayer (its
     modules' weights and maths; the projections that read one input are one GEMM):
@@ -400,17 +493,17 @@ class Qwen35Graph:
         self.rule = (fla_rule() if cuda else None) or inspect.unwrap(q35.torch_chunk_gated_delta_rule)
         self.args = []  # per layer: its weights and sizes for the functions above
         for lay, kind in zip(self.layers, self.kinds):
-            mlp = (lay.post_attention_layernorm.weight, _merged([lay.mlp.gate_proj, lay.mlp.up_proj])[0],
+            mlp = (lay.post_attention_layernorm.weight, fuse([lay.mlp.gate_proj, lay.mlp.up_proj])[0],
                    lay.mlp.down_proj.weight)
             if kind == "linear_attention":
                 a = lay.linear_attn
                 if a.conv1d.bias is not None:
                     raise ValueError("a Gated DeltaNet convolution with a bias (not in Qwen3.5)")
-                w_in, sizes = _merged([a.in_proj_qkv, a.in_proj_z, a.in_proj_b, a.in_proj_a])
+                w_in, sizes = fuse([a.in_proj_qkv, a.in_proj_z, a.in_proj_b, a.in_proj_a])
                 self.args.append(dict(a=a, nw=lay.input_layernorm.weight, w_in=w_in, sizes=sizes, mlp=mlp))
             else:
                 a = lay.self_attn
-                w_qkv, sizes = _merged([a.q_proj, a.k_proj, a.v_proj])
+                w_qkv, sizes = fuse([a.q_proj, a.k_proj, a.v_proj])
                 self.args.append(dict(a=a, nw=lay.input_layernorm.weight, w_qkv=w_qkv, sizes=sizes, mlp=mlp))
         att = [x["a"] for x, k in zip(self.args, self.kinds) if k == "full_attention"]
         gdn = [x["a"] for x, k in zip(self.args, self.kinds) if k == "linear_attention"]
@@ -435,7 +528,7 @@ class Qwen35Graph:
                    gdn_out=lambda h, o, z, gw, out_w: _gdn_out(h, o, z, gw, out_w, geps),
                    att_in=lambda h, nw, w, qn, kn, cos, sin: _att_in(h, nw, w, qn, kn, cos, sin, eps, qs, d, rd),
                    att_out=_att_out, rms=lambda h, w: _rms(h, w, eps))
-        conv = fla_conv1d() if cuda else None  # on CUDA fla's kernel, uncompiled (Triton), in both modes
+        conv, self.conv_kernel = conv_kernel(cuda)  # on CUDA fla's kernel, uncompiled (Triton), in both modes
         self.conv, self.conv_sizes, self.cuda = conv, cs, cuda
         # compact rows (GDNGraphBackend sets them): the attention kernel, fla's varlen pieces, the template prefixes
         self.varlen = self.fla_v = self.template_kv = self.template_st = None
@@ -668,6 +761,9 @@ class GDNGraphBackend(GraphBackend):
         if compile == "layer":
             raise ValueError(f"{model_dir}: --compile-scope layer: the bf16 Llama forward only (Qwen3.5's compiled "
                              "code is per layer kind already)")
+        why = modelopt_refused(model_dir, "graph", gdn=True)  # (it loads with transformers, never load_modelopt_fp8)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
         if compile:
             persist_compile_cache()  # before anything compiles (GraphBackend.__init__)
         why = refused(quant, state_cache_gb, prefix, batches, lean, tree, readout_layer, template,
@@ -695,6 +791,9 @@ class GDNGraphBackend(GraphBackend):
             if fla_varlen() is None:
                 raise ValueError(f"{model_dir}: --batches compact needs flash-linear-attention's "
                                  "chunk_gated_delta_rule forward with chunk indices (flash-linear-attention 0.5)")
+            if fla_conv1d() is None:  # (compact rows call it with the chunk indices; there is no torch fallback)
+                raise ValueError(f"{model_dir}: --batches compact needs flash-linear-attention's causal_conv1d "
+                                 "(fla.modules.conv.causal_conv1d, flash-linear-attention 0.5.2)")
             # (fp32, which the FlashAttention kernels do not take: one SDPA call per prompt, no graph; the gates' fp32
             # rows)
             self.compact_kernel = ("sdpa per prompt" if dtype == "float32" else "fa3" if self.attn == "fa3"
@@ -707,7 +806,11 @@ class GDNGraphBackend(GraphBackend):
         self.dev = next(self.model.parameters()).device
         self.prefill = PREFILL
         self.net = Qwen35Graph(self.model, compile=compile and cuda)
+        self.conv_kernel = self.net.conv_kernel  # (reported at start-up)
         self.fla_pinned = fla_pin() if cuda else 0  # (after Qwen35Graph imported fla's kernels)
+        # (reported at start-up: pinned = this GPU's recorded configs, kept = an earlier start's, nothing timed either
+        # way; timed = at their first launch, and kept for the next start)
+        self.fla_configs = FLA_PINNED if cuda else None
         self.fwd, self.fwd_sfx = self.net.forward, self.net.forward_suffix
         if self.compact:
             if cuda:
@@ -1316,7 +1419,7 @@ class GDNMPSBackend(GDNGraphBackend, MPSBackend):
     on the CPU, without CUDA graphs or compilation; the Gated DeltaNet layers run transformers' torch kernels, as
     --mode eager does there."""
 
-    streams, inflight = False, 1  # (MPSBackend's: one call at a time)
+    KIND = "mps"  # one call at a time, no early readouts (engine.KIND_CAPS)
 
     def __init__(self, model_dir, dtype="bfloat16", shared=True, device=None, adapter=None):
         mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()

@@ -38,11 +38,15 @@ only these temperatures: thresholds, coverage and the engine-level types (act, m
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
+
+from .textio import read_text
 
 ADDED_TOKEN_SCORE = -1000.0  # llama.cpp's converter scores the added tokens so; the -GGUF files keep it
 
@@ -89,6 +93,19 @@ def _lit(text):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
 
 
+STRING_T = '(t ~ "")'  # the option as a string, whatever the label or description was
+
+
+def _fang(var, specials):
+    """Jinja expression for `var` as basal-serve shows it after prompt.defang (each special token broken by a
+    zero-width space after its first character)."""
+    from .prompt import _ZWSP
+
+    for n in specials:
+        var = f"{var}.replace({_lit(n)}, {_lit(n[0] + _ZWSP + n[1:])})"
+    return var
+
+
 def chat_frame(tok):
     """The model's chat template around one system and one user message, with the generation prompt as basal renders
     it (no thinking): (before the system text, between the two, after the user text, whether the template trims the
@@ -107,11 +124,13 @@ def chat_frame(tok):
     return head, mid, tail, trims
 
 
-def systemone_template(head, mid, tail, trims=False):
+def systemone_template(head, mid, tail, trims=False, specials=()):
     """basal prompt format 2 (canonical layout, one option order) as a template for llama.cpp's /v1/systemone. Its
     variables: state, instructions (text or JSON), type, options [{key, description}] in the order llama.cpp reads the
     labels A, B, ... (a choice in request order, noul true then false, score levels low to high). `trims`: the chat
-    template strips the user text (llama.cpp's trim strips ASCII whitespace only, Python's strip all of it)."""
+    template strips the user text (llama.cpp's trim strips ASCII whitespace only, Python's strip all of it).
+    `specials`: the special tokens of the tokenizer (prompt.special_names), broken in the state, the question and the
+    options as prompt.defang does."""
     from .prompt import CODES, PL_CHARS, PREFILL, TEMPLATES_2
 
     def turn(lang):
@@ -124,7 +143,10 @@ def systemone_template(head, mid, tail, trims=False):
     def text(v):
         return f"({v} if {v} is string else {v} | tojson)"
 
-    pl, codes = ", ".join(map(_lit, sorted(PL_CHARS))), ", ".join(map(_lit, CODES[:SYSTEMONE_MAX_OPTIONS]))
+    # the Polish letters, and their NFD spellings (a + U+0328 for "ą"; "ł" has none), which basal-serve normalises
+    # (prompt.lang_of) and a template cannot
+    nfd = sorted({unicodedata.normalize("NFD", c) for c in PL_CHARS} - PL_CHARS)
+    pl, codes = ", ".join(map(_lit, sorted(PL_CHARS) + nfd)), ", ".join(map(_lit, CODES[:SYSTEMONE_MAX_OPTIONS]))
     return "\n".join([
         "{#- basal prompt format 2 for llama.cpp's /v1/systemone, written by basal-export-gguf -#}",
         "{%- if options | length < 2 or options | length > " + str(SYSTEMONE_MAX_OPTIONS) + " -%}",
@@ -133,7 +155,10 @@ def systemone_template(head, mid, tail, trims=False):
         "{%- set ns = namespace(pl=false, opts=\"\") -%}",
         f"{{%- set s = {text('state')} -%}}",
         f"{{%- set q = {text('instructions')} -%}}",
-        # Polish when the state has a Polish letter, else when the question has one (basal-serve's rule)
+        # a request text cannot write a special token of the tokenizer (prompt.defang); Polish letters are not changed
+        f"{{%- set s = {_fang('s', specials)} -%}}",
+        f"{{%- set q = {_fang('q', specials)} -%}}",
+        # Polish when the state has a Polish letter (also in NFD), else when the question has one (basal-serve's rule)
         f"{{%- for c in [{pl}] -%}}{{%- if c in s -%}}{{%- set ns.pl = true -%}}{{%- endif -%}}{{%- endfor -%}}",
         "{%- if not ns.pl -%}",
         f"{{%- for c in [{pl}] -%}}{{%- if c in q -%}}{{%- set ns.pl = true -%}}{{%- endif -%}}{{%- endfor -%}}",
@@ -156,6 +181,7 @@ def systemone_template(head, mid, tail, trims=False):
         "{%- elif d is none -%}{%- set t = k -%}",
         f"{{%- else -%}}{{%- set t = k ~ \": \" ~ {text('d')} -%}}",
         "{%- endif -%}",
+        f"{{%- set t = {_fang(STRING_T, specials)} -%}}",
         "{%- set ns.opts = ns.opts ~ (\"\" if loop.first else \"\\n\") ~ codes[loop.index0] ~ \". \" ~ t -%}",
         "{%- endfor -%}",
         "{%- if ns.pl -%}{{- " + turn("pl") + " -}}{%- else -%}{{- " + turn("en") + " -}}{%- endif -%}"])
@@ -177,6 +203,11 @@ SYSTEMONE_PROBES = (
      {"type": "choice", "instructions": {"ask": "category"}, "criteria": {f"k{i}": None for i in range(26)}}),
     ('He said "stop" \\ and left.\n\nThen {{ nothing }} happened.',
      {"type": "choice", "instructions": "Who left?", "criteria": {"x": {"name": "X", "id": 7}, "y": "Y "}}),
+    # Polish in NFD, as macOS writes it ("o" + U+0301): in the state, then in the question only
+    (unicodedata.normalize("NFD", "Proszę o zwrot pieniędzy za zamówienie 1182."),
+     {"type": "noul", "instructions": "Is the customer asking for a refund?"}),
+    ("Order 1182: delivered on 3 May.",
+     {"type": "noul", "instructions": unicodedata.normalize("NFD", "Czy zamówienie jest już opóźnione?")}),
 )
 
 
@@ -260,17 +291,19 @@ def systemone_metadata(model_dir, calibration=None):
     file used). The model must be prompt format 2 in the canonical layout, read one way, without isolated options."""
     from transformers import AutoTokenizer
 
-    from .prompt import model_format, model_layout, model_option_isolation, model_two_way
+    from .derive import reading_refused
+    from .prompt import model_format, model_layout
 
-    if model_format(model_dir) != 2 or model_layout(model_dir) != "canonical" or model_two_way(model_dir) \
-            or model_option_isolation(model_dir):
+    if model_format(model_dir) != 2 or model_layout(model_dir) != "canonical" or reading_refused(model_dir):
         raise ValueError("--systemone needs a prompt-format-2 model in the canonical layout, read one way, without "
                          "isolated options (its basal.json)")
     tok = AutoTokenizer.from_pretrained(model_dir)
-    template = systemone_template(*chat_frame(tok))
+    from .prompt import special_names
+
+    template = systemone_template(*chat_frame(tok), specials=special_names(tok))
     check_systemone(tok, template)
     cal_path = systemone_calibration(model_dir, calibration)
-    temps = systemone_temperatures(json.loads(cal_path.read_text(encoding="utf-8")))
+    temps = systemone_temperatures(json.loads(read_text(cal_path)))
     meta = {"decision.type": ("string", SYSTEMONE_TYPE), SYSTEMONE_TEMPLATE: ("string", template)}
     meta.update({f"decision.temperature.{k}": ("float32", t) for k, t in temps.items()})
     return meta, cal_path
@@ -320,6 +353,9 @@ def main(argv=None):
                     help="also write the decision metadata of llama.cpp's /v1/systemone (llama-server, LM Studio "
                          "0.4.26+): basal's prompt as a template and the calibrated temperatures; prompt-format-2 "
                          "models, at most 26 options per question")
+    ap.add_argument("--one-way", dest="one_way", action="store_true",
+                    help="export a two-way model (basal.json \"two_way\") for llama.cpp's one-way (causal) reading "
+                         "anyway: its answers then differ from basal-serve's")
     ap.add_argument("--calibration", default=None,
                     help="--systemone: the calibration file whose temperatures are written (default: the model's "
                          + ", else ".join(SYSTEMONE_CALIBRATIONS) + ")")
@@ -346,11 +382,22 @@ def main(argv=None):
                  '".[gguf-export]") or uv pip install "gguf>=0.19"')
     from huggingface_hub import snapshot_download
 
-    files = (MODEL_FILES if a.systemone else ["tokenizer.json"]) if a.gguf else None
+    files = (MODEL_FILES if a.systemone else ["tokenizer.json", "basal.json"]) if a.gguf else None
     model_dir = Path(a.model) if Path(a.model).exists() else Path(snapshot_download(
         a.model, revision=a.revision, allow_patterns=files))
     if not (model_dir / "tokenizer.json").is_file():
         ap.error(f"{a.model} has no tokenizer.json; pass the basal model the GGUF was converted from")
+    from .prompt import model_two_way
+    try:
+        two_way = model_two_way(model_dir)
+    except ValueError as e:
+        sys.exit(f"basal-export-gguf: {e}")
+    if two_way and not a.one_way:  # before the converter runs
+        sys.exit(f"basal-export-gguf: {a.model} is trained to read two ways (basal.json \"two_way\"), but llama.cpp "
+                 "reads a GGUF one way (causally), so its answers differ from basal-serve's (on a two-way model we "
+                 "measured, 61% of the top answers agreed). Pass --one-way to export it for that reading anyway.")
+    if a.one_way and not two_way:
+        ap.error("--one-way is for a two-way model (basal.json \"two_way\"); this one is read one way already")
     decision = cal = None
     if a.systemone:
         try:
@@ -366,11 +413,15 @@ def main(argv=None):
             if done.returncode != 0:
                 sys.exit(f"basal-export-gguf: llama.cpp's converter failed (exit {done.returncode}); "
                          "see its output above")
-        try:
-            ranked, total = fix_gguf(raw, out, model_dir, decision)
+        part = Path(tmp) / out.name  # written in full first, then renamed: an interrupted export leaves no
+        try:  # truncated file under the output's name (nor overwrites an older one)
+            ranked, total = fix_gguf(raw, part, model_dir, decision)
         except ValueError as e:
             sys.exit(f"basal-export-gguf: {e}")
+        os.replace(part, out)
     print(f"wrote {out}: {ranked}/{total} token scores from BPE merges, add_space_prefix=false")
+    if two_way:
+        print("  read one way (--one-way): llama.cpp reads it causally, not two ways as basal-serve does")
     if decision:
         print(f"  decision model for /v1/systemone ({SYSTEMONE_TYPE}, at most {SYSTEMONE_MAX_OPTIONS} options), "
               f"temperatures from {cal.name}")

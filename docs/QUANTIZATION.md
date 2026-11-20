@@ -163,7 +163,7 @@ still the best MLX 4-bit format on mini.) Mini's `-MLX-fp4` ships its own temper
 thresholds are copied from bf16 and not certified for that port.
 
 ```bash
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx --port 8000
 ```
 
@@ -272,8 +272,9 @@ with confidence bounds), NVFP4 by a narrow margin. Use block FP8 when ultra has 
 traffic; use NVFP4 when throughput on Blackwell matters more than the last half point of accuracy. `--nvfp4-scope mlp`
 quantises the MLP only (1.6x); it was not better than the full variant.
 
-The state cache is off in block FP8 until 2.5.1: `--state-cache-gb` is not used there (a warning at start-up), since
-continuing a cached state gave NaN answers on ultra (H100). Requests are then served as without the cache.
+The state cache is off in block FP8: `--state-cache-gb` is not used there (a warning at start-up), since continuing a
+cached state gave NaN answers on ultra (H100). Requests are then served as without the cache. The 2.5.0 notes
+announced the cache in block FP8 for 2.5.1; it has not been delivered yet.
 
 ### int8 for GPUs without FP8 (2.5)
 
@@ -319,7 +320,7 @@ NVFP4 needs Blackwell (B200, B300, RTX 50xx, RTX PRO 6000, DGX Spark). basal-1.5
 costs basal-1.5-mini about 6 accuracy points with almost no speed gain over FP8; use `-FP8`. Run them with vLLM in a separate environment:
 
 ```bash
-uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 basal-serve --model Remek/basal-1.5-4.5B-FP8 --mode vllm --port 8000
 ```
 
@@ -346,7 +347,7 @@ The `Remek/basal-1.0-4.5B-FP8` / `-NVFP4` and `Remek/basal-1.0-1.5B-FP8` / `-NVF
 ModelOpt Hugging Face exports and load in vLLM (tested):
 
 ```bash
-uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"   # separate environment: vLLM brings its own torch
+uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"   # separate environment: vLLM brings its own torch
 basal-serve --model Remek/basal-1.0-4.5B-NVFP4 --mode vllm --port 8000
 ```
 
@@ -358,6 +359,6 @@ H100, offline (`basal-bench`, 1,000 development decisions, both option orders), 
 calibration file for 1.5; both use `CALIBRATION.json`.
 
 SGLang runs in its own environment. Install it with `uv pip install --prerelease=allow "sglang[srt]==0.5.21"` (its kernels need a CUDA 12.9+ toolkit), then
-`uv pip install --no-deps "basal @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"` and, if missing, `uv pip install starlette uvicorn httpx accelerate
+`uv pip install --no-deps "basal @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"` and, if missing, `uv pip install starlette uvicorn httpx accelerate
 safetensors`. This is the setup the SGLang numbers were measured with; the basal engine's own modes (`fast`, `eager`)
 and vLLM use the default install.

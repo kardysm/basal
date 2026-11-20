@@ -43,6 +43,7 @@ import time
 
 from .prompt import lang_of
 from .rank import chunks
+from .textio import open_text
 
 LABELS = {
     "en": {"topic": ("Topic", "Topics"), "page": ("Page", "Pages"), "section": ("Section", "Sections"),
@@ -113,7 +114,7 @@ class Tree:
 
     @classmethod
     def load(cls, path):
-        with open(path, encoding="utf-8") as f:
+        with open_text(path) as f:  # a BOM (Notepad) or UTF-16 (PowerShell 5) too
             return cls(json.loads(line) for line in f if line.strip())
 
     def save(self, path):
@@ -419,7 +420,8 @@ def main(argv=None):
     if a.cmd == "build":
         from .navtree import build
         nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
-                      max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang)
+                      max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
+                      skip=[a.out])
         tree = Tree(nodes)
         tree.save(a.out)
         kinds = {}
@@ -445,7 +447,7 @@ def main(argv=None):
                 print(f"{n:>3}  {h['score']:.3f}  {h['id']}  {h['text'][:100]}")
             print(f"{r['latency_ms']:.0f} ms, {sum(s['requests'] for s in r['stages'])} requests", file=sys.stderr)
             return
-        with open(a.queries, encoding="utf-8") as f:
+        with open_text(a.queries) as f:
             for line in f:
                 if not line.strip():
                     continue

@@ -144,6 +144,29 @@ def test_rank_chunk_zero_falls_back_to_requests_of_50_beyond_the_context():
     assert [len(b["questions"]) for b in srv.calls] == [120]
 
 
+CANDS = [f"candidate text number {i}" for i in range(120)]
+
+
+def test_rank_chunk_zero_falls_back_to_requests_of_50_beyond_max_prompt():
+    """A list that fits the context but not --max-prompt-mb as one shared context (every prompt holds the state):
+    answered in requests of 50, not refused. basal-navigate's final stage (chunk 0, one shared context of its
+    passages) was refused with 422 on basal-serve's defaults."""
+    srv = server(lambda t: 1.0)
+    srv.context, srv.max_prompt = (20000, "the model's context"), 400 * 1024  # (2 orders) 120: ~1 MiB; 50: ~190 KB
+    out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0,
+                                                       "candidates": CANDS}}})
+    assert [len(b["questions"]) for b in srv.calls] == [50, 50, 20]
+    assert len(out["answers"]["r"]["ranking"]) == 120
+
+
+def test_rank_chunk_zero_keeps_one_shared_context_within_max_prompt():
+    srv = server(lambda t: 1.0)
+    srv.context, srv.max_prompt = (20000, "the model's context"), 4 * 2**20
+    run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0,
+                                                 "candidates": CANDS}}})
+    assert [len(b["questions"]) for b in srv.calls] == [120]
+
+
 def test_rank_in_flight_counts_its_requests():
     srv = server(lambda t: 1.0)
     seen = []
@@ -158,6 +181,39 @@ def test_rank_in_flight_counts_its_requests():
     assert srv.in_flight == 0 and all(f >= q for f, q in seen) and max(f for f, _ in seen) >= 2
 
 
+@pytest.mark.parametrize("others", [False, True])
+def test_a_failed_rank_request_cancels_its_other_requests(others):
+    """One failed sub-request fails the rank request, and the others are cancelled: their work (being prepared, queued)
+    is dropped, never run for nobody after the client got its error (a server answering the next clients behind
+    it)."""
+    srv = server(lambda t: 1.0)
+    started, finished = [], []
+    decide = srv.decide
+
+    async def spy(body):
+        if any(rank.is_rank(q) for q in body["questions"].values()):
+            return await decide(body)
+        i = len(started)
+        started.append(i)
+        if i == 0:
+            raise RequestError("the first chunk is longer than the context")
+        await asyncio.sleep(0.3)  # (a long preparation)
+        finished.append(i)
+        return await decide(body)
+    srv.decide = spy
+    body = {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 2,
+                                               "candidates": list("abcdefgh")}}}
+    if others:
+        body["questions"]["q"] = {"type": "noul", "instructions": "Other?"}
+
+    async def go():
+        with pytest.raises(RequestError, match="first chunk"):
+            await srv._run(body)
+        await asyncio.sleep(0.6)  # the others would have finished by now
+    asyncio.run(go())
+    assert len(started) == 4 + others and finished == [] and srv.in_flight == 0
+
+
 @pytest.mark.parametrize("q, msg", [
     ({"instructions": "Is it relevant?", "candidates": ["a", "b"]}, "{candidate}"),
     ({"candidates": "a b"}, "candidates must be"),
@@ -169,6 +225,9 @@ def test_rank_in_flight_counts_its_requests():
     ({"candidates": ["a", "b"], "order": "last"}, "order must be"),
     ({"candidates": ["a", "b"], "prior": {"7": 1}}, "unknown candidates"),
     ({"candidates": ["a", "b"], "prior": {"0": -1}}, "prior must be"),
+    ({"candidates": ["a", "b"], "prior": {"0": float("inf")}}, "not a finite number"),  # (the request's check)
+    ({"candidates": ["a", "b"], "prior": {"0": float("nan")}}, "not a finite number"),
+    ({"candidates": ["a", "b"], "prior": {"0": 10**400}}, "prior must be"),
     ({"candidates": [{"key": "a", "text": "x"}, {"key": "a", "text": "y"}]}, "unique"),
     ({"candidates": [{"key": "a"}]}, "has no text"),
     ({"candidates": ["a", "b"], "max_error": 0.05}, "max_error is not available"),

@@ -58,9 +58,10 @@ value contains spaces. Inspect commands without launching with `make -n`.
 
 ## Development checks
 
-The [pre-commit configuration](.pre-commit-config.yaml) provides fast, read-only checks for Python syntax and
-critical errors (Ruff `E9`, `F63`, `F7`, `F82`), merge conflicts, private keys, TOML, YAML, JSON, and JSONL.
-It covers the engine, server, clients, benchmarks, examples, tests, and figure scripts. JSON checks include the
+The [pre-commit configuration](.pre-commit-config.yaml) provides fast, read-only checks: Ruff with the rules of
+`pyproject.toml` (`E`, `F`, `W`), the same version CI runs over the whole repository (0.15.16), merge conflicts,
+private keys, TOML, YAML, JSON, and JSONL. It covers the engine, server, clients, benchmarks, examples, tests, tools,
+notebooks, and figure scripts. JSON checks include the
 checked-in OpenAPI fixture; JSONL checks parse each nonblank line, matching the batch runner. These are syntax
 checks, not request or response schema validation; the latter remains in `tests/test_server.py`.
 
@@ -140,7 +141,10 @@ Thank you to the people whose work is in this repository, by pull request:
   while GPU memory stays free ([#41](https://github.com/rkinas/basal/pull/41)); torch.compile's cache kept across
   reboots ([#47](https://github.com/rkinas/basal/pull/47)), less host work in the CUDA cascade
   ([#44](https://github.com/rkinas/basal/pull/44)) and `--compile-scope layer`
-  ([#49](https://github.com/rkinas/basal/pull/49)).
+  ([#49](https://github.com/rkinas/basal/pull/49)); in 2.5.4 `basal-prepare` building the engine `basal-serve`
+  runs ([#106](https://github.com/rkinas/basal/pull/106)) and the RTX 4090 measured with basal-2.0
+  ([#111](https://github.com/rkinas/basal/pull/111)); in 2.8.0 less host work per request ([#100](https://github.com/rkinas/basal/pull/100)) and `--state-cache-bits 8` in
+  stacked layers ([#110](https://github.com/rkinas/basal/pull/110)).
 - Grzegorz Brzezinka ([@agentGreg](https://github.com/agentGreg)): the calibration report's per-type ECE as
   `basal-serve` applies the temperatures ([#24](https://github.com/rkinas/basal/pull/24)), the per-type label count for
   the 1% target in CALIBRATION.md ([#25](https://github.com/rkinas/basal/pull/25)), the Apple M5 Max benchmark tables in
@@ -158,9 +162,11 @@ Thank you to the people whose work is in this repository, by pull request:
 - Marcin Brzeżański ([@marcinbrzezanski](https://github.com/marcinbrzezanski)): Prometheus metrics: the engine version,
   the state cache's evictions and prefix hits, and a cache read that never waits for the engine
   ([#48](https://github.com/rkinas/basal/pull/48)); a state cache that keeps the branches of shared histories
-  ([#56](https://github.com/rkinas/basal/pull/56)).
+  ([#56](https://github.com/rkinas/basal/pull/56)); Qwen3.5 defaulting to `fast` on SM120 with FLA, validated on
+  RTX 5060 Ti under native Windows ([#114](https://github.com/rkinas/basal/pull/114)).
 - Grzegorz Stark ([@gstark0](https://github.com/gstark0)): `--state-cache-gb` and `--prefix-cache` on Apple Silicon
   (`--mode mlx`), with the guard against MLX's fused attention losing precision for a few queries over a cache
+  ([#50](https://github.com/rkinas/basal/pull/50)); in 2.6.0 the refusal of a RoPE that depends on the sequence length there
   ([#50](https://github.com/rkinas/basal/pull/50)).
 - Dariusz Koryto ([@dkoryto](https://github.com/dkoryto)): continuous integration, ruff and the CPU tests on Linux and
   macOS for every pull request ([#53](https://github.com/rkinas/basal/pull/53)); a Python client for every question
@@ -168,11 +174,14 @@ Thank you to the people whose work is in this repository, by pull request:
   request with task questions refused instead of misread ([#59](https://github.com/rkinas/basal/pull/59));
   `basal-interpolate` ([#60](https://github.com/rkinas/basal/pull/60)); changelog fragments in `docs/changes`
   ([#55](https://github.com/rkinas/basal/pull/55)); and in 2.5.3 `basal-run --preset` fixed
-  ([#91](https://github.com/rkinas/basal/pull/91)), batch flags measured on the DGX Spark
+  ([#91](https://github.com/rkinas/basal/pull/91)), batch flags measured on a Dell Pro Max with GB10
   ([#94](https://github.com/rkinas/basal/pull/94)), tests independent of their order, GPU, torch version and runner
   speed ([#86](https://github.com/rkinas/basal/pull/86), [#87](https://github.com/rkinas/basal/pull/87),
   [#88](https://github.com/rkinas/basal/pull/88)) and the CI on two workers
-  ([#89](https://github.com/rkinas/basal/pull/89)).
+  ([#89](https://github.com/rkinas/basal/pull/89)); and in 2.6.0 a request cancelled when its client disconnects
+  ([#132](https://github.com/rkinas/basal/pull/132)) and the helpdesk triage example ([#96](https://github.com/rkinas/basal/pull/96)); in 2.8.0 `basal-calibrate
+  --keep-shipped` ([#113](https://github.com/rkinas/basal/pull/113)) and the measurements behind the long lane by default
+  ([#130](https://github.com/rkinas/basal/issues/130)).
 - Rafal Wiktorowicz ([@onlypositivetravelvibes-dotcom](https://github.com/onlypositivetravelvibes-dotcom)): the 2.5.2
   fixes: the start-up 503 for every HTTP method ([#80](https://github.com/rkinas/basal/pull/80)), config probes that
   say why they fell back ([#81](https://github.com/rkinas/basal/pull/81)), `basal-serve` on native Windows and
@@ -180,7 +189,21 @@ Thank you to the people whose work is in this repository, by pull request:
   ([#83](https://github.com/rkinas/basal/pull/83)) and HTTP 422 for an unknown question type
   ([#84](https://github.com/rkinas/basal/pull/84)); in 2.5.3 Windows paths and `basal-attach` without symlink rights
   ([#85](https://github.com/rkinas/basal/pull/85)) and `basal-bench` timing HTTP engines on prompts their cache has
-  not seen ([#90](https://github.com/rkinas/basal/pull/90)).
+  not seen ([#90](https://github.com/rkinas/basal/pull/90)); in 2.5.4 `basal-loadtest`, `basal-calibrate` and
+  `basal-agree` on inputs they failed on ([#102](https://github.com/rkinas/basal/pull/102)), malformed requests
+  refused before the run ([#103](https://github.com/rkinas/basal/pull/103)) and request text that cannot forge a
+  turn ([#104](https://github.com/rkinas/basal/pull/104)); in 2.5.5 the API key of the client on a shared HTTP
+  client ([#121](https://github.com/rkinas/basal/pull/121)), the verdicts of `basal-selfcheck`
+  ([#118](https://github.com/rkinas/basal/pull/118)), SIGTERM and `basal-serve`'s exit handlers
+  ([#123](https://github.com/rkinas/basal/pull/123)), and media base64, short engine results and numbers too large
+  for a float ([#120](https://github.com/rkinas/basal/pull/120), [#126](https://github.com/rkinas/basal/pull/126),
+  [#122](https://github.com/rkinas/basal/pull/122)); in 2.6.0 files saved on Windows and the `--api-keys` rules ([#115](https://github.com/rkinas/basal/pull/115)),
+  `--targets` and the bucket edge of `basal-calibrate` ([#116](https://github.com/rkinas/basal/pull/116)), gold checks and the determinism report
+  ([#117](https://github.com/rkinas/basal/pull/117)), the calibration temperature check ([#119](https://github.com/rkinas/basal/pull/119)), images, amounts and rank listings
+  ([#120](https://github.com/rkinas/basal/pull/120)), the GPU mask and the typeset minus ([#121](https://github.com/rkinas/basal/pull/121)), NaN comparators
+  ([#122](https://github.com/rkinas/basal/pull/122)), question-file errors and the agree cache ([#123](https://github.com/rkinas/basal/pull/123)), act's short form
+  ([#125](https://github.com/rkinas/basal/pull/125)) and a truncated state's language ([#126](https://github.com/rkinas/basal/pull/126)); in 2.8.0 the decision log's
+  request key ([#119](https://github.com/rkinas/basal/pull/119)).
 
 Measurements in the docs, from issues: Kamil ([@kamilrosa](https://github.com/kamilrosa)), Apple M5 Pro numbers for
 basal-1.0, basal-2.0 and basal-omni ([#7](https://github.com/rkinas/basal/issues/7),

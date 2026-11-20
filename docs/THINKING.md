@@ -7,7 +7,7 @@ certified 5% threshold; the decision is then read out again over the state and t
 think weights in the model's `think/` folder, so the server needs vLLM:
 
 ```bash
-uv pip install "basal[fp8,vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+uv pip install "basal[fp8,vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 # vLLM 0.31 replaces this environment's torch with one built for CUDA 13.0, which needs an NVIDIA driver >= 580;
 # or, since vLLM brings its own torch, keep it in a separate environment and pass --think-python <that env's python>
 
@@ -22,9 +22,15 @@ Per request, on a `--think auto` server:
 - `"think": "auto"` (the default), `"off"` (a one-pass answer for this request) or `"force"` (every question of a think
   type thinks); `"think_text": true` returns the note;
 - a question that thought answers with the second readout's probabilities and confidence plus `"think": {"tokens",
-  "ms", "calibration", "no_think": {...}}` (the one-pass answer); every answer carries `"meta": {"think": {"used",
-  "tokens"}}`;
-- `multi` questions, tool sets and requests whose state was truncated never think.
+  "ms", "calibration", "no_think": {...}}` (the one-pass answer), and with `max_error` / `coverage` its `abstain` /
+  `answer_set` under the second readout's calibration (without one it abstains, and the set is every option); every
+  answer carries `"meta": {"think": {"used", "tokens"}}`;
+- `ask_if` reads the answers after thinking, so a question is skipped (or not) by the answer the request gets;
+- `multi` questions, tool sets, tasks, `rank` questions, requests with images or audio (the second readout reads text
+  only) and requests whose state was truncated never think;
+- the second readout reads the canonical prompt layout, as its thinking weights and `CALIBRATION.think.json` were
+  made, also when the first readout uses another one (`--layout` or the model's `basal.json`); basal-serve says so at
+  start-up.
 
 Measured once on Werdykt, both rows on the same pod (one H100 80GB, default mode, 16 clients for the speed column):
 

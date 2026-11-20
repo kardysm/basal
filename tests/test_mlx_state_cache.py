@@ -74,10 +74,11 @@ def test_a_cut_is_ignored_without_a_cache(tmp_path, forward):
 @FORWARDS
 def test_single_prompts_and_the_packed_path(tmp_path, forward):
     """A single prompt with a cut reuses the cached state (it would otherwise go to the batches without a prefix); with
-    --mlx-packed a cut group runs on the KV-cache path, an uncut one stays packed."""
+    --mlx-packed a cut group runs on the KV-cache path, an uncut one stays packed. (continuing: the two requests' row
+    counts give the same bits, so the second request may take the first one's state.)"""
     pytest.importorskip("mlx.core")
     m = tiny_llama(tmp_path)
-    be = cached_stub(tmp_path, packed=True, forward=forward)
+    be = cached_stub(tmp_path, packed=True, forward=forward, continuing=True)
     one = [TOKS[4]]
     first = be.run_shared([(one, [LIDS[4]], len(STATE))])[0]
     both = be.run_shared([(TOKS[:2], LIDS[:2], len(STATE)), (TOKS[2:4], LIDS[2:4])])
@@ -315,3 +316,86 @@ def test_a_single_prompt_runs_its_rest_in_one_forward(tmp_path, forward):
     seen.clear()
     assert be.run_shared([(one, [LIDS[4]], len(STATE))])[0] == cold and seen == [20]
     assert close(reference(m, one, [LIDS[4]]), cold)
+
+
+@FORWARDS
+def test_a_state_cached_by_another_request_gives_the_uncached_bits(tmp_path, forward):
+    """Several requests about one state (the usual use of the cache): the state is cached by a single question, then
+    read by a request of other questions. With 8-bit weights its answers equal the server's without the cache bit for
+    bit (docs/HARDWARE.md, Apple M4 state cache): an entry whose rows were computed at another row count is not
+    continued (MLXBackend._kernels), whether the root matches it exactly or only begins with it."""
+    pytest.importorskip("mlx.core")
+    tiny_llama(tmp_path)
+    plain, cached = mlx_stub(tmp_path, "q8", forward=forward), mlx_stub(tmp_path, "q8", forward=forward)
+    cached.state_cache = StateCache(2 ** 30)
+    one = [STATE + list(range(7, 26)) + [3]]
+    assert cached.run_shared([(one, LIDS[4:], len(STATE))])[0] == plain.run_shared([(one, LIDS[4:])])[0]
+    assert cached._kernels(len(one[0])) != cached._kernels(len(TOKS[0]))  # other bits at the group's row count
+    for _ in range(2):  # computed afresh at the group's row count, then from its own entry
+        assert cached.run_shared([(TOKS, LIDS, len(STATE))])[0] == plain.run_shared([(TOKS, LIDS)])[0]
+    assert cached.run_shared([(one, LIDS[4:], len(STATE))])[0] == plain.run_shared([(one, LIDS[4:])])[0]
+    st = cached.state_cache.stats()
+    assert (st["entries"], st["misses"], st["hits"]) == (2, 2, 2)  # one entry per row count, each found again
+
+
+@pytest.mark.parametrize("rope, ok", [
+    (None, True),
+    ({"rope_type": "linear", "rope_theta": 1e6, "factor": 2.0}, True),
+    ({"rope_type": "llama3", "rope_theta": 1e6, "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+      "original_max_position_embeddings": 64}, True),
+    ({"rope_type": "dynamic", "rope_theta": 1e6, "factor": 2.0}, False),  # base depends on the length of the call
+    ({"rope_type": "yarn", "rope_theta": 1e6, "factor": 2.0, "original_max_position_embeddings": 64}, True),
+    ({"rope_type": "longrope", "rope_theta": 1e6, "original_max_position_embeddings": 64, "long_factor": [1.5] * 8,
+      "short_factor": [1.0] * 8}, True),
+])
+def test_the_cache_needs_a_static_rope(tmp_path, monkeypatch, rope, ok):
+    """Cached keys are continued in forwards of other lengths, so the server refuses the cache for a RoPE that depends
+    on the sequence length (dynamic NTK); mlx-lm's yarn and longrope have fixed frequencies (see below) and are
+    accepted, as is Gemma 4's proportional RoPE (basal-omni)."""
+    pytest.importorskip("mlx.core")
+    from types import SimpleNamespace
+
+    from basal import engine
+    from tests.test_mlx import tiny_gemma4
+    tiny_llama(tmp_path, rope)
+    assert mlx_stub(tmp_path)._cache_rope_ok() is ok
+    tok = SimpleNamespace(pad_token="<pad>", eos_token="</s>", pad_token_id=0)  # no tokenizer files here
+    monkeypatch.setattr(engine.AutoTokenizer, "from_pretrained", lambda *a, **k: tok)
+    if ok:
+        assert engine.MLXBackend(tmp_path, state_cache_gb=0.1).state_cache is not None
+    else:
+        with pytest.raises(SystemExit, match="RoPE"):
+            engine.MLXBackend(tmp_path, state_cache_gb=0.1)
+        assert engine.MLXBackend(tmp_path).state_cache is None  # without the cache it serves as before
+    tiny_gemma4(tmp_path / "g4")
+    assert mlx_stub(tmp_path / "g4")._cache_rope_ok()
+
+
+@pytest.mark.parametrize("cfg, fixed", [
+    (None, True),
+    ({"rope_type": "linear", "factor": 2.0}, True),
+    ({"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+      "original_max_position_embeddings": 32}, True),
+    ({"rope_type": "yarn", "factor": 2.0, "original_max_position_embeddings": 32}, True),
+    ({"rope_type": "longrope", "original_max_position_embeddings": 32, "long_factor": [1.5] * 8,
+      "short_factor": [1.0] * 8}, True),
+    ({"rope_type": "proportional", "partial_rotary_factor": 0.25}, True),
+    ({"rope_type": "dynamic", "factor": 2.0}, False),
+], ids=lambda v: v.get("rope_type") if isinstance(v, dict) else str(v))
+def test_the_accepted_ropes_rotate_a_continued_state_as_the_whole(cfg, fixed):
+    """What the cache relies on, per RoPE kind of the installed mlx-lm: the keys of a state rotated in its own forward,
+    then the rest at its offset, equal the whole sequence rotated in one forward, past max_position_embeddings too.
+    The kinds _cache_rope_ok accepts must keep this; dynamic NTK does not."""
+    mx = pytest.importorskip("mlx.core")
+    from mlx_lm.models.rope_utils import initialize_rope
+    rope = initialize_rope(16, 1e4, False, cfg, max_position_embeddings=64)
+    be = MLXBackend.__new__(MLXBackend)
+    be.model = type("M", (), {"model": type("D", (), {"layers": [
+        type("L", (), {"self_attn": type("A", (), {"rope": rope})()})()]})()})()
+    assert be._cache_rope_ok() is fixed
+    mx.random.seed(0)
+    x = mx.random.normal((1, 2, 200, 16))
+    whole = rope(x)
+    same = all(mx.array_equal(mx.concatenate([rope(x[:, :, :k]), rope(x[:, :, k:], offset=k)], axis=2), whole).item()
+               for k in (8, 40, 100, 150))
+    assert same is fixed

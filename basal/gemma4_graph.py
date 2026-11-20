@@ -121,6 +121,16 @@ def _flex_attention():
 LayerC = namedtuple("LayerC", "heads kv_heads d eps sizes")  # constants of a layer (sizes: of a merged q / k / v)
 
 
+def load_nvfp4_amax(amax):
+    """--nvfp4-amax as the NVFP4 path reads it: {"<layer>.<projection>": largest |input|} from a dict or a JSON file,
+    either that mapping or {"amax": mapping} (the shipped NVFP4_AMAX.json)."""
+    if not isinstance(amax, dict):
+        import json
+        with open(amax, encoding="utf-8") as f:
+            amax = json.load(f)
+    return amax.get("amax", amax) if isinstance(amax.get("amax"), dict) else amax
+
+
 def _rms(x, w, eps):
     """Gemma4RMSNorm: in fp32, x * (mean(x^2) + eps)^-0.5, times the weight (None: the values' norm), back to x's
     dtype."""
@@ -263,10 +273,8 @@ class Gemma4Graph:
         else:  # the decoder layers come from host memory (--quant-load cpu): each one to `stream` (the GPU), merged and
             # quantised there before the next, the same operations on the same weights as above
             self.merged = self.fp8 = 0
-            if fp8 == "nvfp4" and not isinstance(nvfp4_amax, dict):
-                import json
-                with open(nvfp4_amax) as f:
-                    nvfp4_amax = json.load(f)
+            if fp8 == "nvfp4":
+                nvfp4_amax = load_nvfp4_amax(nvfp4_amax)
             for i, layer in enumerate(self.layers):
                 layer.to(stream)
                 self.merged += self._merge([i]) if merge else 0
@@ -289,17 +297,13 @@ class Gemma4Graph:
 
     @staticmethod
     def _fuse(mods):
-        """One linear for several that read the same input: their weights concatenated into a new tensor, and the
-        modules' own weights become views of it (transformers' forward of the same model still runs; no second
-        copy). -> (linear, output sizes)."""
-        w = torch.cat([x.weight.detach() for x in mods])
+        """One linear for several that read the same input (blockquant.fuse: the modules' own weights become views of
+        its weight) -> (linear, output sizes)."""
+        from .blockquant import fuse
+        w, sizes = fuse(mods)
         lin = torch.nn.Linear(w.shape[1], w.shape[0], bias=False, device="meta", dtype=w.dtype)
         lin.weight = torch.nn.Parameter(w, requires_grad=False)
-        o = 0
-        for x in mods:
-            x.weight = torch.nn.Parameter(w[o: o + x.out_features], requires_grad=False)
-            o += x.out_features
-        return lin, [x.out_features for x in mods]
+        return lin, sizes
 
     @torch.no_grad()
     def _merge(self, layers=None):
@@ -388,13 +392,10 @@ class Gemma4Graph:
         {"<layer>.<projection>": the calibrated largest |input|}). The first and the last `keep` layers stay bf16, as
         do the embeddings and the head. Layer by layer, the bf16 weights freed as it goes; layers: their indices
         (default every layer). -> the number of GEMMs."""
-        import json
         from .nvfp4 import NVFP4Linear, build, fits
         if scope not in ("all", "mlp"):
             raise ValueError(f"--nvfp4-scope {scope!r}: all or mlp")
-        if not isinstance(amax, dict):
-            with open(amax) as f:
-                amax = json.load(f)
+        amax = load_nvfp4_amax(amax)
         build()
         n = 0
 

@@ -16,7 +16,9 @@ Request: "think": "auto" (the default when the server runs --think auto), "off",
 type, for calibration readouts); "think_text": true returns the reasoning. A question that thought answers with readout
 2's probabilities and confidence plus "think": {"tokens", "ms", "calibration", "no_think": {"probabilities",
 "confidence"}}; every answer of a think server carries "meta": {"think": {"used", "tokens"}} (what benchmark harnesses
-read). Multi questions, tool sets and requests whose state was truncated never think.
+read). A thought answer keeps the question's max_error / coverage (abstain, answer_set) under readout 2's
+calibration, and ask_if reads the answers after thinking. Multi questions, tool sets, tasks, rank questions, requests
+with media (readout 2 reads text only) and requests whose state was truncated never think.
 """
 import argparse
 import asyncio
@@ -32,12 +34,14 @@ from pathlib import Path
 import httpx
 import torch
 
-from . import server
+from . import rank, server, tasks
+from .cli import positive
 from .engine import resolve
-from .facts import inject as inject_facts
+from .jsonl import read_lines
 from .prompt import PREFILL, RequestError, render
-from .server import (Server, act_answer, certified, check_calibration, refuse_lean_flex, temper, temperature,
-                     to_items)
+from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
+                     temperature)
+from .textio import read_text
 from .tools import answer as tool_answer
 
 TYPES = ("choice", "noul", "score", "act", "tool")  # single-readout types
@@ -52,7 +56,7 @@ class Sidecar:
     def __init__(self, model, adapter=None, python=None, mem=0.3, max_len=8192, max_options=255, deterministic=False,
                  url=None, log="basal-think-vllm.log"):
         self.name = "think" if adapter else "base"
-        self.max_len, self.proc, self.http = max_len, None, None
+        self.max_len, self.proc, self.http, self.log_file = max_len, None, None, None
         self.lock = asyncio.Lock() if deterministic else None  # --deterministic: one vLLM request at a time
         if url:  # a running server: --served-model-name base, and --lora-modules think=<adapter> with an adapter
             self.url = url.rstrip("/")
@@ -75,7 +79,8 @@ class Sidecar:
         # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports);
         # same process group as the server: stopping the server's group stops vLLM too
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        self.proc = subprocess.Popen(cmd, stdout=open(log, "ab"), stderr=subprocess.STDOUT, env=env)
+        self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
+        self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env)
         atexit.register(self.close)
 
     def close(self):
@@ -85,6 +90,8 @@ class Sidecar:
                 self.proc.wait(30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+        if self.log_file is not None:
+            self.log_file.close()
 
     def wait_ready(self, timeout=1200):
         t0 = time.time()
@@ -139,11 +146,12 @@ def think_calibration(md, path):
             raise SystemExit(f"--think-calibration {path}: no such file")
         print(f"basal think: warning: no {p.name} in the model; readout 2 is served uncalibrated", flush=True)
         return {}, "missing"
-    return json.loads(p.read_text(encoding="utf-8")), p.name
+    return json.loads(read_text(p)), p.name
 
 
 def answer(q, pl, cal):
-    """Readout 2's probabilities (canonical order) -> the answer of the question's type, as Server.decide builds it."""
+    """Readout 2's probabilities (canonical order) -> the answer of the question's type, as Server.decide builds it,
+    with the question's coverage / max_error under readout 2's calibration (cal)."""
     probs = {k: float(v) for k, v in zip(q["keys"], pl)}
     conf = float(max(pl))
     if q["type"] == "act":
@@ -151,11 +159,13 @@ def answer(q, pl, cal):
     if q["type"] == "tool":
         return tool_answer(q, probs, conf, cal)
     if q["type"] == "noul":
-        return {"type": "noul", "noul": probs["true"], "probabilities": probs, "confidence": conf}
-    if q["type"] == "score":
-        return {"type": "score", "score": float(sum(i * v for i, v in enumerate(pl))),
-                "legend": dict(zip(q["keys"], q["options"])), "probabilities": probs, "confidence": conf}
-    return {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
+        ans = {"type": "noul", "noul": probs["true"], "probabilities": probs, "confidence": conf}
+    elif q["type"] == "score":
+        ans = {"type": "score", "score": float(sum(i * v for i, v in enumerate(pl))),
+               "legend": dict(zip(q["keys"], q["options"])), "probabilities": probs, "confidence": conf}
+    else:
+        ans = {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
+    return plain_limits(ans, q, probs, conf, cal) if "coverage" in q or "max_error" in q else ans
 
 
 class ThinkServer(Server):
@@ -181,6 +191,9 @@ class ThinkServer(Server):
         print(f"basal think: auto below the certified {MAX_ERROR:.0%} thresholds, <= {a.think_tokens} tokens, "
               f"weights {weights}{f' + adapter {adapter}' if adapter else ''}, readout 2 calibration "
               f"{self.think_cal_name}", flush=True)
+        if getattr(self, "layout", "canonical") != "canonical":
+            print(f"basal think: readout 2 reads the canonical layout, as its weights and calibration were made "
+                  f"(readout 1: {self.layout})", flush=True)
 
     def routed(self, q, ans, mode):
         if q["type"] not in TYPES or q.get("multi") or len(q["branches"]) != 1:
@@ -205,21 +218,26 @@ class ThinkServer(Server):
         pl = temper(p, temperature(self.think_cal, q.get("base", q["type"]), len(p))).tolist()
         return (pl, notes, n, round((time.perf_counter() - t0) * 1000, 2)), None
 
-    async def decide(self, body):
-        mode = body.get("think", self.think)
-        if mode not in ("off", "auto", "force"):
+    def admit(self, body):  # (second_readout: the think pass, before ask_if reads the answers)
+        if isinstance(body, dict) and body.get("think", self.think) not in ("off", "auto", "force"):
             raise RequestError('think must be "off", "auto" or "force"')
-        out = await super().decide(body)
+        return super().admit(body)
+
+    async def second_readout(self, body, out, qs):
         if self.think == "off":
             return out
+        mode = body.get("think", self.think)
         t0 = time.perf_counter()
         todo = []
-        if mode != "off" and not out["usage"].get("truncated"):
-            state = body["state"]
-            if body.get("facts") == "auto":  # the state readout 1 saw
-                state = inject_facts(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
-            todo = [q for q in to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
-                    if self.routed(q, out["answers"][q["name"]], mode)]
+        # (a request with images or audio: readout 2 would read its text only)
+        media = body.get("media") is not None or body.get("images") is not None
+        if mode != "off" and not out["usage"].get("truncated") and not media:
+            # the plain questions answered, as readout 1 read them (the state it saw, facts appended): not tasks or
+            # rank, which are answered from several decisions, nor a question ask_if skipped (null)
+            plain = {n for n, q in body["questions"].items()
+                     if isinstance(q, dict) and not tasks.is_task(q) and not rank.is_rank(q)}
+            todo = [q for q in qs if q["name"] in plain and out["answers"].get(q["name"]) is not None
+                    and self.routed(q, out["answers"][q["name"]], mode)]
         n_think = 0
         for q, (res, why) in zip(todo, await asyncio.gather(*(self.think_one(q) for q in todo))):
             old = out["answers"][q["name"]]
@@ -240,6 +258,8 @@ class ThinkServer(Server):
             n_think += 1
         out["usage"]["think_questions"] = n_think
         for a in out["answers"].values():  # every answer of a think server says whether it used the reasoning
+            if not isinstance(a, dict):  # (null: skipped by ask_if)
+                continue
             th = a.get("think") or {}
             a.setdefault("meta", {})["think"] = {"used": "tokens" in th, "tokens": th.get("tokens", 0)}
         out["usage"]["latency_ms"] = round(out["usage"]["latency_ms"] + (time.perf_counter() - t0) * 1000, 2)
@@ -306,10 +326,10 @@ def rows_main(argv):
     ap.add_argument("--out", required=True)
     ap.add_argument("--think", choices=["auto", "off", "force"], default="auto")
     ap.add_argument("--text", action="store_true", help="keep the reasoning in the rows")
-    ap.add_argument("--concurrency", type=int, default=32)
+    ap.add_argument("--concurrency", type=positive, default=32, help="requests in flight (at least 1)")
     a = ap.parse_args(argv)
     bodies, decisions = load(a.data)
-    lines = Path(a.data).read_text(encoding="utf-8").splitlines()
+    lines = read_lines(a.data)
     for b in bodies:
         b["think"] = a.think
         if a.text:

@@ -3,7 +3,7 @@
 A client for `basal-serve`'s `POST /v1/systemone` ([docs/API.md](../../docs/API.md)). It sends the same requests and
 reads the same answers as the Python client (`basal/client.py`), with types for every question type and answer.
 
-- `fetch` only: Node >= 18, Deno, Bun and browsers; no runtime dependencies.
+- `fetch` only: Node >= 18.17 (`AbortSignal.any`), Deno, Bun and browsers; no runtime dependencies.
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
   images, usage and errors. `decide()` returns answers typed by the question's `type`.
 - Not published to npm yet: build it from this directory (below).
@@ -47,7 +47,9 @@ full.usage.skipped;
 
 Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, and any other field, sent
 as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel. Question fields `ask_if`,
-`depends_on`, `coverage`, `max_error`, `option_keys` and `evidence` are in the types. `basal.models()` and
+`depends_on`, `coverage`, `max_error`, `option_keys` and `evidence` are in the types, as are rank questions
+(`{type: "rank", instructions: "Does {candidate} ...?", candidates}`, answered with a `RankAnswer`) and the
+answers of basal-router `--fallback` (`answered_by: "fallback"`: probabilities and confidence may be null). `basal.models()` and
 `basal.health()` read `GET /v1/models` and `GET /health`.
 
 ## Errors
@@ -58,8 +60,8 @@ Every failure throws a `BasalError` with `kind`, `status`, `detail` (the server'
 |---|---|---|
 | `validation` | HTTP 422: the request must change | no |
 | `unavailable` | HTTP 503: the GPU ran out of memory, or the server is still starting | yes |
-| `server` | HTTP 500 and any other status | no |
-| `timeout`, `network` | no answer | yes |
+| `server` | HTTP 500 and any other status | only 429, 502 and 504 (a proxy or router in front) |
+| `timeout`, `network` | no answer, or the response broke off (`timeout` covers the body too) | yes |
 
 Both error formats (`{"error": "..."}` and `basal-serve --error-format openai`) are read. A request you cancel with
 your own `signal` rethrows the abort error.
@@ -75,5 +77,7 @@ BASAL_PYTHON=/path/to/env/bin/python npm test
 ```
 
 The stub reads the probabilities from weights written at the end of each option (`"first ~0.6"`); the tests use that
-to know the answer they expect. `test/presets_fixture.json` holds the Python presets, to check that
-`src/presets.ts` (generated from `basal/presets.py`) has not drifted.
+to know the answer they expect. `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
+from `basal/presets.py`: the fixture holds the Python presets and the answers of its `lang_of`, `guard` and `route` on
+shared cases, which these tests compare `langOf`, `guard` and `route` with. A Python test
+(`tests/test_ts_presets.py`) fails when a change of `basal/presets.py` has not been regenerated into both files.

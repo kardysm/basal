@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 
 from basal import router as R
 from basal import router_ui as RU
+from basal import ui as U
 
 KEY = "k-123"
 
@@ -67,7 +68,8 @@ def ui_router(ready=None, ui=None, asked=None, **kw):
 def test_off_adds_no_route_and_leaves_choose_alone():
     rt = R.Router(NAMES, transport=fleet(set(NAMES), {}))
     a = R.app(rt, poll_s=3600)
-    assert [r.path for r in a.routes] == ["/v1/systemone", "/v1/basal", "/health", "/v1/models", "/metrics"]
+    assert [r.path for r in a.routes] == ["/v1/systemone", "/v1/basal", "/v1/decisions", "/health", "/health/",
+                                         "/v1/models", "/metrics"]
     assert rt.choose.__func__ is R.Router.choose                                    # not wrapped
     with TestClient(a) as c:
         asyncio.run(rt.poll())
@@ -91,7 +93,8 @@ def test_main_without_ui_imports_nothing_of_it():
     out = subprocess.run([sys.executable, "-c", MAIN_OFF], capture_output=True, text=True, timeout=120,
                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     r = json.loads(out.stdout.strip().splitlines()[-1])
-    assert r == {"routes": ["/v1/systemone", "/v1/basal", "/health", "/v1/models", "/metrics"], "ui": False,
+    assert r == {"routes": ["/v1/systemone", "/v1/basal", "/v1/decisions", "/health", "/health/", "/v1/models",
+                            "/metrics"], "ui": False,
                  "ui_mod": False}
 
 
@@ -208,7 +211,7 @@ def test_main_with_ui_serves_the_page_and_redacts_its_options(monkeypatch):
     monkeypatch.setattr(R.signal, "signal", lambda *a: None)
     R.main(["--replicas", "http://127.0.0.1:9", "--ui", "on", "--fallback", "http://user:pw@llm:8100/v1?token=t",
             "--fallback-model", "m", "--fallback-extra", '{"api_key": "sk-secret"}'])
-    with TestClient(seen["app"]) as c:
+    with TestClient(seen["app"], base_url="http://127.0.0.1:8000") as c:  # (bound to 127.0.0.1: Host checked)
         assert c.get("/ui").status_code == 200
         d = c.get("/ui/state").json()
     opts = {k: (v, changed) for k, v, changed in d["config"]["options"]}
@@ -219,11 +222,28 @@ def test_main_with_ui_serves_the_page_and_redacts_its_options(monkeypatch):
     assert dict(d["config"]["facts"])["replicas"] == 1
 
 
+def test_route_urls_are_redacted_like_the_others(monkeypatch):
+    """--route SCRIPT=URL[,URL]: each URL of the value is shown without user, password and query, as --replicas and
+    --fallback are; the script name stays."""
+    import uvicorn
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **k: seen.update(app=app))
+    monkeypatch.setattr(R.signal, "signal", lambda *a: None)
+    R.main(["--replicas", "http://127.0.0.1:9", "--ui", "on",
+            "--route", "cyrillic=http://user:s3cret@127.0.0.1:10/?token=t,http://u2:p2@127.0.0.1:11"])
+    with TestClient(seen["app"], base_url="http://127.0.0.1:8000") as c:  # (bound to 127.0.0.1: Host checked)
+        d = c.get("/ui/state").json()
+    opts = {k: v for k, v, _ in d["config"]["options"]}
+    assert opts["route"] == ["cyrillic=http://127.0.0.1:10/,http://127.0.0.1:11"]
+    text = json.dumps(d)
+    assert "s3cret" not in text and "p2" not in text and "token=t" not in text
+
+
 def test_page_loads_nothing_from_outside_and_stays_small():
-    page = (RU.HERE / "router_ui.html").read_text()
+    page = (U.HERE / "router_ui.html").read_text()  # (served by ui.with_page, with basal-serve's fonts)
     assert not re.search(r"(src|href)=[\"']?(https?:)?//", page) and "@import" not in page
     assert not re.search(r"fetch\(['\"]https?:", page)
-    size = len(page.encode()) + sum((RU.HERE / "fonts" / f).stat().st_size for f in RU.FONTS)
+    size = len(page.encode()) + sum((U.HERE / "fonts" / f).stat().st_size for f in U.FONTS)
     assert size <= 400_000
 
 

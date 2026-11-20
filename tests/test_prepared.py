@@ -3,6 +3,7 @@ saving and loading write and read (torch's cache-artifact calls stubbed: the com
 a GPU)."""
 import argparse
 import json
+import os
 
 import pytest
 import torch
@@ -103,6 +104,92 @@ def test_prepare_needs_a_gpu(monkeypatch):
         prepared.main(["--model", "x"])
 
 
+def test_prepare_builds_the_engine_basal_serve_runs(tmp_path, monkeypatch):
+    """basal-prepare starts the engine through basal-serve's Server with basal-serve's parse of the same flags (its
+    defaults too: 2.5.2 built GraphBackend with the constructor's, padded rows without the template prefix, which
+    basal-serve does not run on Hopper), loads no prepared directory itself, and writes where basal-serve's lookup for
+    those flags finds it."""
+    import basal.server as S
+    m = model(tmp_path / "m")
+    seen = []
+
+    class Built:
+        def __init__(self, a):
+            seen.append(a)
+            self.md = str(m)
+    monkeypatch.setattr(S, "Server", Built)
+    monkeypatch.setattr(S, "default_mode", lambda model, revision=None: "fast")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(prepared, "environment", lambda: dict(ENV))
+    monkeypatch.setattr(torch.compiler, "save_cache_artifacts", lambda: None)
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    for flags in ([], ["--batches", "compact", "--compile-scope", "layer", "--attn", "fa2", "--mode", "fast"]):
+        prepared.main(["--model", str(m)] + flags)
+        want = S.parser().parse_args(["--model", str(m)] + flags + ["--prepared", "off"])
+        want.mode = "fast"
+        assert vars(seen[-1]) == vars(want)
+        attn = "fa2" if flags else "auto"
+        assert prepared.locate(m, prepared.key_fields(m, "fast", "bfloat16", attn)) is not None  # Server's lookup
+
+
+def test_other_flag_sets_add_their_kernels_to_the_directory(tmp_path, monkeypatch):
+    """The engine flags are not in the key: preparing the same model with basal-serve's defaults and with other flags
+    writes one Inductor file each (inductor.bin, inductor-<flags>.bin) into the one directory, the manifest lists
+    both, and a start loads both; preparing a flag set again replaces only its own file."""
+    blobs, loaded = iter([b"defaults", b"compact", b"compact again"]), []
+    monkeypatch.setattr(torch.compiler, "save_cache_artifacts", lambda: (next(blobs), None))
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", lambda b: loaded.append(b))
+    f = dict(ENV, architecture="a", mode="fast", dtype="bfloat16", attn="auto")
+    d = tmp_path / "p"
+    prepared.save(d, f)
+    compact = prepared.inductor_file({"batches": "compact"})
+    prepared.save(d, f, flags={"batches": "compact"})
+    man = prepared.save(d, f, flags={"batches": "compact"})
+    assert man["files"] == sorted(["inductor.bin", compact, "manifest.json"]) and compact != "inductor.bin"
+    assert man["flag_sets"] == {"inductor.bin": {}, compact: {"batches": "compact"}}
+    assert (d / "inductor.bin").read_bytes() == b"defaults" and (d / compact).read_bytes() == b"compact again"
+    assert prepared.locate(tmp_path, f, str(d)) == d
+    out = prepared.load(d)
+    assert sorted(loaded) == [b"compact again", b"defaults"] and set(out["inductor"]) == {"inductor.bin", compact}
+
+
+def test_an_interrupted_save_leaves_the_previous_file(tmp_path):
+    """Files of a prepared directory are written under a temporary name and renamed over the old one: a write that
+    fails (an interrupted or overlapping save) leaves the previous file whole and no temporary file behind."""
+    p = tmp_path / "fla_configs.json"
+    p.write_text('{"kernels": {}}')
+
+    def broken(tmp):
+        tmp.write_text('{"ker')
+        raise OSError("disk full")
+    with pytest.raises(OSError):
+        prepared._replace(p, broken)
+    assert p.read_text() == '{"kernels": {}}' and sorted(x.name for x in tmp_path.iterdir()) == ["fla_configs.json"]
+
+
+def test_prepare_with_think_builds_the_think_server(tmp_path, monkeypatch):
+    """--think auto: basal-serve builds ThinkServer (its sidecar takes GPU memory before the graphs are sized), and so
+    does basal-prepare."""
+    import basal.server as S
+    import basal.think as T
+    m, built = model(tmp_path / "m"), []
+
+    class Built:
+        def __init__(self, a):
+            built.append(type(self).__name__)
+            self.md = str(m)
+    monkeypatch.setattr(S, "Server", type("Server", (Built,), {}))
+    monkeypatch.setattr(T, "ThinkServer", type("ThinkServer", (Built,), {}))
+    monkeypatch.setattr(S, "default_mode", lambda model, revision=None: "fast")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(prepared, "environment", lambda: dict(ENV))
+    monkeypatch.setattr(torch.compiler, "save_cache_artifacts", lambda: None)
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    prepared.main(["--model", str(m), "--think", "auto"])
+    prepared.main(["--model", str(m)])
+    assert built == ["ThinkServer", "Server"]
+
+
 def gdn_model(d):
     return model(d, layer_types=["linear_attention", "full_attention"])
 
@@ -124,7 +211,7 @@ def test_key_of_a_shipped_directory(tmp_path, monkeypatch):
 def test_patch_release_keeps_the_key():
     """The basal version in the key is the compiled-code version: 2.5.1 changes no compiled code, so it keys as 2.5.0
     and loads the directories shipped for 2.5.0."""
-    assert prepared.environment()["basal"] == prepared.PREPARED_ENGINE == "2.5.0"
+    assert prepared.environment()["basal"] == prepared.PREPARED_ENGINE == "2.8.0"
 
 
 def test_compiled_code_version_follows_the_release():
@@ -247,6 +334,18 @@ def test_broken_inductor_file_is_left_out(tmp_path, monkeypatch):
     assert prepared.load(tmp_path)["inductor"] == "not loaded (EOFError)"
 
 
+def test_broken_inductor_file_still_loads_the_fla_configs(tmp_path, monkeypatch):
+    def broken(b):
+        raise EOFError("truncated")
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", broken)
+    monkeypatch.setattr(gdn_graph, "FLA_CONFIGS", None)
+    (tmp_path / "inductor.bin").write_bytes(b"x")
+    (tmp_path / "fla_configs.json").write_text("{}")
+    out = prepared.load(tmp_path)
+    assert out["inductor"] == "not loaded (EOFError)" and out["fla"] == str(tmp_path / "fla_configs.json")
+    assert gdn_graph.FLA_CONFIGS == tmp_path / "fla_configs.json"
+
+
 def test_save_lists_its_files(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.compiler, "save_cache_artifacts", lambda: (b"kernels", None))
     man = prepared.save(tmp_path / "p", dict(ENV, architecture="a", mode="fast", dtype="bfloat16", attn="auto"))
@@ -257,3 +356,108 @@ def test_prepare_into_model_needs_a_local_directory(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     with pytest.raises(SystemExit, match="local model directory"):
         prepared.main(["--model", "Remek/not-a-dir", "--into-model"])
+
+
+def test_only_trusted_publishers_kernels_load_from_the_hub(tmp_path, monkeypatch, capsys):
+    """Compiled kernels are code the compiler cache runs: --prepared auto loads those a Hugging Face repository ships
+    (fetched, or in its snapshot) only for a trusted publisher (BASAL_PREPARED_TRUST, default Remek); for others only
+    what basal-prepare wrote into the user cache on this machine. A local model directory is trusted."""
+    import huggingface_hub
+
+    import basal.engine
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("BASAL_PREPARED_TRUST", raising=False)
+    snap = model(tmp_path / "snap")
+    f = prepared.key_fields(snap, "fast", env=ENV)
+    k = prepared.key(f)
+    d = snap / "prepared" / k
+    d.mkdir(parents=True)
+    (d / "manifest.json").write_text(json.dumps(dict(fields=f, key=k, files=["inductor.bin", "manifest.json"])))
+    (d / "inductor.bin").write_text("kernels")
+    asked, loaded = [], []
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **kw: asked.append(a) or (_ for _ in ()).throw(
+        FileNotFoundError("none")))
+    monkeypatch.setattr(basal.engine, "persist_compile_cache", lambda: None)
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", lambda b: loaded.append(b))
+    assert prepared.startup(snap, f, "auto", "someone/x", "main") is None  # its snapshot's kernels: not loaded
+    assert loaded == [] and asked == [] and "not trusted" in capsys.readouterr().out
+    assert prepared.startup(snap, f, "auto", "Remek/x", "main")["dir"] == str(d) and loaded == [b"kernels"]
+    monkeypatch.setenv("BASAL_PREPARED_TRUST", "someone, other")
+    assert prepared.startup(snap, f, "auto", "someone/x", "main")["dir"] == str(d)
+    monkeypatch.setenv("BASAL_PREPARED_TRUST", "")
+    assert prepared.startup(snap, f, "auto", "Remek/x", "main") is None  # nobody trusted
+    assert prepared.startup(snap, f, "auto", str(snap), None)["dir"] == str(d)  # a local model directory
+    own = tmp_path / "cache" / k  # what basal-prepare wrote on this machine loads for any publisher
+    own.mkdir(parents=True)
+    (own / "manifest.json").write_text(json.dumps(dict(fields=f, key=k, files=["manifest.json"])))
+    assert prepared.startup(snap, f, "auto", "someone/x", "main")["dir"] == str(own)
+
+
+@pytest.fixture(autouse=True)
+def _restore_recheck(monkeypatch):
+    """load() wraps torch's CachingAutotuner.recheck_autotune_cache (own_autotune_cache): each test gets it back."""
+    try:
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    except ImportError:
+        return
+    monkeypatch.setattr(CachingAutotuner, "recheck_autotune_cache", CachingAutotuner.recheck_autotune_cache)
+
+
+def test_under_moves_a_foreign_path_into_the_own_cache(tmp_path):
+    own = str(tmp_path / "own")
+    assert prepared._under("/tmp/basal-prepare/.cache/basal/torchinductor/ab/cab.py", own) == f"{own}/ab/cab.py"
+    assert prepared._under(f"{own}/ab/cab.py", own) == f"{own}/ab/cab.py"  # already its own: as it is
+    assert prepared._under(None, own) is None and prepared._under("", own) == ""
+    assert prepared._under(f"{own}-other/ab/x.best_config", own) == f"{own}/ab/x.best_config"  # a sibling is foreign
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes into a read-only directory")
+def test_a_loaded_kernel_reads_and_writes_its_autotune_result_in_the_own_cache(tmp_path, monkeypatch):
+    """A statically launched kernel loaded from a prepared directory keeps the builder's paths. Its autotune lookup
+    found nothing there (the prepared pick is in this start's cache), and its save raised in a builder's directory
+    this user cannot write. Now both go to this start's cache: the prepared pick is read, the builder's directory is
+    neither read nor written. (torch's recheck is stood in by what it does with the two paths.)"""
+    from types import SimpleNamespace
+
+    from torch._inductor.runtime.autotune_cache import AutotuneCache
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    builder, own = tmp_path / "builder" / "torchinductor", tmp_path / "own" / "torchinductor"
+    src = builder / "ab" / "cabcdef.py"
+    src.parent.mkdir(parents=True)
+    own.mkdir(parents=True)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(own))
+    cache = AutotuneCache.create({}, str(src), "h")  # (as torch pickled it at the builder's compile)
+    entry = os.path.basename(cache.local_cache[1])
+    pick = {"XBLOCK": 64, "num_warps": 4, "num_stages": 1, "configs_hash": "h"}
+    (own / "ab").mkdir()
+    (own / "ab" / entry).write_text(json.dumps(pick))  # as load_cache_artifacts populates it
+    for p in (src.parent, builder):
+        p.chmod(0o555)  # another user's, or read-only
+
+    def recheck(self):  # torch's: a lookup by the kernel's filename, a save through its pickled hook
+        found = AutotuneCache.create({}, self.filename, "h")
+        got = found.local_cache[0].get(found.local_cache[1])
+        hook = self.save_cache_hook.__self__
+        hook.local_cache[0].put(hook.local_cache[1], dict(pick, timed=True))
+        return got
+    monkeypatch.setattr(CachingAutotuner, "recheck_autotune_cache", recheck)
+    try:
+        with pytest.raises(PermissionError):  # before: the save into the builder's directory
+            CachingAutotuner.recheck_autotune_cache(SimpleNamespace(filename=str(src), save_cache_hook=cache.save))
+        assert prepared.own_autotune_cache() and prepared.own_autotune_cache()  # (installed once)
+        kernel = SimpleNamespace(filename=str(src), save_cache_hook=cache.save)
+        assert CachingAutotuner.recheck_autotune_cache(kernel) == pick  # the prepared pick, from the own cache
+        assert kernel.filename == str(own / "ab" / "cabcdef.py") and cache.local_cache[1] == str(own / "ab" / entry)
+        assert sorted(p.name for p in builder.rglob("*")) == ["ab"]  # nothing written at the builder's
+        assert json.loads((own / "ab" / entry).read_text())["timed"]  # its save: in the own cache
+    finally:
+        for p in (builder, src.parent):
+            p.chmod(0o755)
+
+
+def test_load_keeps_the_autotune_cache_of_loaded_kernels_its_own(tmp_path, monkeypatch):
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", lambda b: None)
+    (tmp_path / "inductor.bin").write_bytes(b"kernels")
+    prepared.load(tmp_path)
+    assert getattr(CachingAutotuner.recheck_autotune_cache, "basal_own_cache", False)

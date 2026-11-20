@@ -8,14 +8,16 @@ questions) and the probabilities that basal's own PyTorch engine (fp32) gave for
 requests to your server and prints, over all readouts:
 
   top-1 agreement     the share of questions whose most probable option is the reference's. A disagreement where the
-                      reference's top two options are within 0.02 counts as agreeing ("outside near ties"): any change
-                      of rounding can flip those
+                      server's top option was within 0.02 of the reference's top, in the reference, counts as
+                      agreeing ("outside near ties"): any change of rounding can flip those
   max |dp|            the largest change of any option's probability, and the mean
   seconds             wall time per request
 
 The exit status is 0 when the agreement outside near ties is at least --gate (default 0.98), 1 otherwise. Start the
 server without calibration (basal-serve ... --no-calibration), as the reference was made: the check compares raw
-probabilities. Requests the server had to cut (usage.truncated: the context is too short) are left out and counted.
+probabilities. Requests the server had to cut (usage.truncated: the context is too short) are left out and counted; the check
+fails (exit 1) when fewer than half of the requests were compared, when a request failed or when a question came back
+unanswered.
 
 Make a reference file for a model (a maintainer's step; run it against a server of the native engine, fp32):
 
@@ -30,6 +32,8 @@ import urllib.request
 from pathlib import Path
 
 from . import __version__, synth
+from .cli import add_api_key, headers, refused
+from .textio import read_text
 
 TIE = 0.02
 SHAPES = ((12, 200), (6, 800), (2, 1500))  # (requests, state tokens)
@@ -58,21 +62,35 @@ def build_requests():
     return reqs
 
 
-def call(url, path, body=None, timeout=300):
+def call(url, path, body=None, timeout=300, key=None):
+    """GET (body None) or POST url + path -> the JSON answer; key: the server's API key (basal.cli.headers)."""
     req = urllib.request.Request(url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"}, method="GET" if body is None else "POST")
+                                 headers={"content-type": "application/json", **headers(key)},
+                                 method="GET" if body is None else "POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise SystemExit(f"{url}{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
+        raise SystemExit(refused(f"{url}{path}", e.code, key)
+                         or f"{url}{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
     except OSError as e:
         raise SystemExit(f"{url}{path}: {e} (is the server running?)") from None
+    except ValueError as e:  # a 200 that is not JSON (a proxy's error page)
+        raise SystemExit(f"{url}{path}: the reply is not JSON ({e})") from None
 
 
-def server_info(url):
-    m = call(url, "/v1/models")["models"][0]
-    return {"name": m.get("name"), "mode": m.get("mode"), "uncalibrated": not m.get("temperature_per_prim")}
+def uncalibrated(entry):
+    """Whether a GET /v1/models entry serves raw probabilities: every temperature 1.0, the per-type ones and the
+    per-option-count ones of a format-2 calibration (as basal-calibrate checks a server)."""
+    temps = list((entry.get("temperature_per_prim") or {}).values())
+    for per_bucket in (entry.get("temperature_per_bucket") or {}).values():
+        temps += list((per_bucket or {}).values())
+    return all(float(t) == 1.0 for t in temps)
+
+
+def server_info(url, key=None):
+    m = call(url, "/v1/models", key=key)["models"][0]
+    return {"name": m.get("name"), "mode": m.get("mode"), "uncalibrated": uncalibrated(m)}
 
 
 def find(reference):
@@ -84,13 +102,13 @@ def find(reference):
     raise SystemExit(f"reference {reference!r}: not a file; shipped references: {', '.join(shipped) or 'none'}")
 
 
-def make_reference(url, out, note=""):
-    info = server_info(url)
+def make_reference(url, out, note="", key=None):
+    info = server_info(url, key)
     if not info["uncalibrated"]:
         raise SystemExit("the reference needs raw probabilities: start the server with --no-calibration")
     items = []
     for req in build_requests():
-        res = call(url, "/v1/systemone", {"state": req["state"], "questions": req["questions"]})
+        res = call(url, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
         items.append({**req, "answers": {k: {"type": a["type"], "probabilities": a["probabilities"]}
                                          for k, a in res["answers"].items()}})
     ref = {"format": 1, "model": (info["name"] or "").removesuffix("-GGUF"), "engine": info["mode"], "basal": __version__,
@@ -103,39 +121,50 @@ def compare(ref, got):
     """Probability dicts of one question -> (top-1 agrees, agrees outside near ties, max |dp|, sum |dp|, options)."""
     keys = list(ref)
     r, g = [ref[k] for k in keys], [got.get(k, 0.0) for k in keys]
+    if any(x != x or abs(x) == float("inf") for x in g + r):  # a NaN or infinite answer or reference is the largest possible change, never an agreement
+        return False, False, 1.0, float(len(keys)), len(keys)
     a, b = max(range(len(r)), key=r.__getitem__), max(range(len(g)), key=g.__getitem__)
-    hi = sorted(r, reverse=True)
     dps = [abs(x - y) for x, y in zip(r, g)]
-    return a == b, a == b or hi[0] - hi[1] < TIE, max(dps), sum(dps), len(keys)
+    # near tie: the server's top option is within TIE of the reference's top, in the reference's probabilities (a
+    # three-way tie counts), so a flip to an option the reference ranked clearly lower is still a disagreement
+    return a == b, a == b or r[a] - r[b] < TIE, max(dps), sum(dps), len(keys)
 
 
-def check(url, reference, gate, note):
-    ref = json.loads(find(reference).read_text(encoding="utf-8"))
-    info = server_info(url)
+def check(url, reference, gate, note, key=None):
+    ref = json.loads(read_text(find(reference)))
+    info = server_info(url, key)
     if info["name"] and ref["model"] and info["name"].removesuffix("-GGUF") != ref["model"].removesuffix("-GGUF"):
         print(f"warning: the server reports model {info['name']!r}, the reference is for {ref['model']!r}", file=sys.stderr)
     if not info["uncalibrated"]:
         print("warning: the server applies a calibration; start it with --no-calibration, or the probabilities are "
               "tempered and the |dp| below is not the engine's", file=sys.stderr)
-    rows, cut, errors, times = [], 0, 0, []
+    rows, cut, errors, missing, times = [], 0, 0, 0, []
     for it in ref["items"]:
         t = time.perf_counter()
         try:
-            res = call(url, "/v1/systemone", {"state": it["state"], "questions": it["questions"]})
+            res = call(url, "/v1/systemone", {"state": it["state"], "questions": it["questions"]}, key=key)
         except SystemExit as e:
             errors += 1
             print(f"{it['id']}: {e}", file=sys.stderr)
             continue
         times.append(time.perf_counter() - t)
+        if not isinstance(res, dict) or not isinstance(res.get("answers"), dict):
+            # a 200 that is JSON but not an answer ({"error": ...}, null, a list): a failed request
+            errors += 1
+            print(f"{it['id']}: the reply is not an answer object ({str(res)[:100]})", file=sys.stderr)
+            continue
         if (res.get("usage") or {}).get("truncated"):
             cut += 1
             continue
         for name, want in it["answers"].items():
             a = res["answers"].get(name)
-            if a:
-                rows.append((it["id"], name, want["type"], *compare(want["probabilities"], a["probabilities"])))
+            if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
+                missing += 1  # unanswered or without probabilities: not a pass
+                continue
+            rows.append((it["id"], name, want["type"], *compare(want["probabilities"], a["probabilities"])))
     if not rows:
-        raise SystemExit("no readouts compared (every request failed or was cut)")
+        raise SystemExit("no readouts compared (every request failed, was cut or came back without answers: "
+                         f"{errors} failed, {cut} cut, {missing} answers missing)")
     n = len(rows)
     top1 = sum(r[3] for r in rows) / n
     agree = sum(r[4] for r in rows) / n
@@ -145,9 +174,9 @@ def check(url, reference, gate, note):
     print(f"basal-selfcheck {__version__}  reference {ref['model']} ({ref['engine']}, basal {ref['basal']}): {ref['note']}")
     print(f"server       {info['name']} ({info['mode']})" + (f"   {note}" if note else ""))
     print(f"requests     {len(ref['items'])}: {len(ref['items']) - cut - errors} compared, {cut} cut by the context "
-          f"(usage.truncated), {errors} failed")
+          f"(usage.truncated), {errors} failed, {missing} answers missing")
     print(f"readouts     {n}")
-    print(f"top-1        {top1:.4f}   outside near ties (top two within {TIE}) {agree:.4f}")
+    print(f"top-1        {top1:.4f}   outside near ties (server's top within {TIE} of the reference's top) {agree:.4f}")
     print(f"|dp|         mean {sum(r[6] for r in rows) / options:.4f}   max {worst[5]:.4f} ({worst[0]} {worst[1]})")
     print(f"seconds      p50 {times[len(times) // 2]:.2f}   max {times[-1]:.2f} per request" if times else "")
     for t in ("choice", "noul", "score"):
@@ -155,8 +184,9 @@ def check(url, reference, gate, note):
         if sub:
             print(f"  {t:<7}    {len(sub):>4} readouts  top-1 {sum(r[3] for r in sub) / len(sub):.4f}  "
                   f"max |dp| {max(r[5] for r in sub):.4f}")
-    ok = agree >= gate and not errors
-    print(f"{'PASS' if ok else 'FAIL'}  (gate: agreement outside near ties >= {gate}, no failed request)")
+    ok = agree >= gate and not errors and not missing and len(ref["items"]) - cut - errors >= len(ref["items"]) / 2
+    print(f"{'PASS' if ok else 'FAIL'}  (gate: agreement outside near ties >= {gate}, no failed request, no missing answer, "
+          "at least half of the requests compared)")
     return 0 if ok else 1
 
 
@@ -168,12 +198,13 @@ def main(argv=None):
     ap.add_argument("--note", default="", help="what you test, printed with the result (GPU, driver, quantisation); "
                     "with --make-reference: how the reference was made")
     ap.add_argument("--make-reference", dest="make", metavar="FILE", help="write a reference file from this server")
+    add_api_key(ap)
     a = ap.parse_args(argv)
     if a.make:
-        return make_reference(a.url, a.make, a.note)
+        return make_reference(a.url, a.make, a.note, a.api_key)
     if not a.reference:
         ap.error("--reference is required (or --make-reference FILE)")
-    sys.exit(check(a.url, a.reference, a.gate, a.note))
+    sys.exit(check(a.url, a.reference, a.gate, a.note, a.api_key))
 
 
 if __name__ == "__main__":

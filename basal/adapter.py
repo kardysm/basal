@@ -26,6 +26,9 @@ from pathlib import Path
 
 import numpy as np
 
+from . import derive
+from .textio import read_text
+
 MLX_WEIGHTS, PEFT_WEIGHTS, CONFIG = "adapters.safetensors", "adapter_model.safetensors", "adapter_config.json"
 # a text decoder's layer under the prefixes of mlx-lm, PEFT and transformers (model., base_model.model.model.,
 # language_model.model., base_model.model.model.language_model. ...); anything else (vision_tower.encoder.layers.N,
@@ -107,7 +110,7 @@ def canonical(key):
 
 
 def read(path):
-    from safetensors.numpy import load_file
+    from safetensors.torch import load_file  # (the numpy reader has no bfloat16: PEFT / Unsloth save bf16 adapters)
     fmt, weights, scale = validate(path)
     pat = _MLX_KEY if fmt == "mlx" else _PEFT_KEY
     parts = {}
@@ -122,7 +125,7 @@ def read(path):
         side = m[2].lower()
         if side in parts.setdefault(key, {}):
             _fail(path, f"{k}: a second {side} tensor for {key}")
-        v = np.asarray(v, dtype=np.float32)
+        v = np.asarray(v.float().numpy(), dtype=np.float32)
         parts[key][side] = v.T if fmt == "mlx" else v  # mlx-lm stores a [in, r], b [r, out]
     deltas = {}
     for key, ab in sorted(parts.items()):
@@ -195,6 +198,9 @@ def merge_torch(model, ad):
             w = mod.weight
             if w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
                 raise SystemExit(f"--adapter {ad.name}: {key}: FP8 weights cannot take a merge")
+            if not w.dtype.is_floating_point or w.element_size() < 2:  # (int8 / 4-bit quantised linears)
+                raise SystemExit(f"--adapter {ad.name}: {key}: {str(w.dtype).replace('torch.', '')} weights cannot "
+                                 "take a merge (merge into the bf16 model)")
             _check_shape(ad, key, w.shape)
             w.copy_(merged(w, delta(ad, key)))
     return len(ad.deltas)
@@ -253,11 +259,6 @@ def _temp_dir():
     return out
 
 
-# files of a model directory a fused checkpoint does not take over: the base model's calibration, NVFP4 activation
-# scales and checksums no longer hold for the merged weights (the adapter's calibration is copied, fused_calibration)
-NOT_FUSED = ("CALIBRATION*", "NVFP4_AMAX.json", "SHA256SUMS")
-
-
 def _weight_names(ad, md):
     """{canonical key: (safetensors file, tensor name)} of the adapter's modules in checkpoint md; refused when a module
     is missing or found twice."""
@@ -287,8 +288,10 @@ def fuse_checkpoint(md, ad, out):
     """Write checkpoint md with the adapter merged into `out` (a new or empty directory): every safetensors file again,
     with the same tensor names, dtypes and metadata, its decoder layers' weights merged as merge_torch merges them
     (merged()), so a server of `out` loads the weights --adapter merges at load bit for bit; every other file is copied
-    as it is (config.json, the index, tokenizer, template, basal.json), but not NOT_FUSED nor subdirectories -> the
-    number of merged modules. FP8 weights cannot take a merge (refused)."""
+    as it is (config.json, the index, tokenizer, template, basal.json), but not subdirectories nor what does not hold
+    for other weights (derive.stale: the base model's calibrations, NVFP4 activation scales, evidence head, card,
+    manifest and checksums; the adapter's calibration is copied, fused_calibration) -> the number of merged modules.
+    FP8 and integer weights cannot take a merge (refused)."""
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -318,7 +321,7 @@ def fuse_checkpoint(md, ad, out):
         save_file(tensors, str(out / f.name), metadata=meta)
         del tensors
     for f in sorted(md.iterdir()):
-        if f.is_file() and f.suffix != ".safetensors" and not any(f.match(s) for s in NOT_FUSED):
+        if f.is_file() and f.suffix != ".safetensors" and not derive.stale(f.name):
             shutil.copy2(f, out / f.name)
     return len(names)
 
@@ -361,14 +364,15 @@ def fused_copy(md, ad):
 
 def fused_calibration(cal, ad, out):
     """An adapter's calibration file for the merged checkpoint `out`: fitted_on names the merged model (no revision, no
-    adapter) and keeps the origin as fused_from; None for a file fitted with another adapter (or none)."""
+    model files, no adapter) and keeps the origin as fused_from; None for a file fitted with another adapter (or
+    none)."""
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return cal  # not written by basal-calibrate: copied as it is
     if fitted.get("adapter") != ad.identity:
         return None
     origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
-    fitted = {k: v for k, v in fitted.items() if k not in ("revision", "adapter")}
+    fitted = {k: v for k, v in fitted.items() if k not in ("revision", "model_files", "adapter")}
     return dict(cal, fitted_on=dict(fitted, model=Path(out).resolve().name, fused_from=f"{origin}+{ad.identity}"))
 
 
@@ -394,7 +398,7 @@ def main():
     check_space(md, out, f"--out {out}: the merged checkpoint has the size of the model's weights")
     n = fuse_checkpoint(md, ad, out)
     for f in sorted(ad.path.glob("CALIBRATION*.json")):  # fitted with this adapter
-        cal = fused_calibration(json.loads(f.read_text(encoding="utf-8")), ad, out)
+        cal = fused_calibration(json.loads(read_text(f)), ad, out)
         if cal is None:
             print(f"basal-fuse-adapter: {f.name} was fitted with another adapter than {ad.identity}: not copied")
         else:

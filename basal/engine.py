@@ -44,7 +44,9 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import adapter as adapter_module
-from .prompt import PREFILL, RequestError, check_option_tokenizer, model_option_isolation, model_two_way
+from .prompt import (PREFILL, RequestError, check_option_tokenizer, model_option_isolation, model_two_way,
+                     shared_length)
+from .readout import WROWS_BYTES, CodeReadout, code_rows  # noqa: F401  (the one code readout; re-exported)
 
 
 METADATA_FILES = ["*.json", "*.jinja", "*.model", "*.txt", "*.md", "Modelfile*"]  # tokenizer, template, calibration
@@ -65,7 +67,6 @@ def resolve(name, revision=None, metadata_only=False):
 
 def default_device():
     """BASAL_DEVICE if set, else cuda, else Apple Silicon (mps), else cpu."""
-    import os
     if os.environ.get("BASAL_DEVICE"):
         return os.environ["BASAL_DEVICE"]
     if torch.cuda.is_available():
@@ -111,16 +112,79 @@ def _memo_media(proc):
     return proc
 
 
-class EagerBackend:
+def has_sliding_window(cfg):
+    """Whether a decoder config has sliding-window attention layers (Gemma 4's layer_types, or a sliding_window in use)."""
+    types = getattr(cfg, "layer_types", None)
+    if types:
+        return "sliding_attention" in types
+    return bool(getattr(cfg, "sliding_window", None)) and getattr(cfg, "use_sliding_window", True) is not False
+
+
+class Capabilities(NamedTuple):
+    """What the engine of one kind (server.MODES: eager, graph, exit, mps, ...) can do, the one place this is said: its
+    class reads streams / inflight from it, and the server's option checks (server.options_refused) read the rest."""
+    streams: bool = False           # run_shared(..., done=callback) reports each group as soon as it is read out
+    inflight: int = 1               # engine calls the server may run at once
+    state_cache: bool = False       # --state-cache-gb
+    prefix_cache: bool = False      # --prefix-cache on
+    batches: bool = False           # --batches (compact rows ...)
+    attn: bool = False              # --attn (the kernel of the causal forwards)
+    media: bool = False             # --media on (images, audio)
+    two_way: bool = False           # models trained with two-way reading (basal.json "two_way")
+    option_isolation: bool = False  # models with isolated option blocks (basal.json "option_isolation")
+    in_process: bool = True         # the model runs in this process (--deterministic, the long lane)
+
+
+KIND_CAPS = {
+    "eager": Capabilities(media=True, two_way=True, option_isolation=True),
+    "graph": Capabilities(streams=True, inflight=2, state_cache=True, prefix_cache=True, batches=True, attn=True,
+                          two_way=True),
+    "exit": Capabilities(state_cache=True, batches=True, attn=True),
+    "mps": Capabilities(),
+    "mlx": Capabilities(state_cache=True, prefix_cache=True),
+    "gguf": Capabilities(),
+    "strix": Capabilities(),
+    "tpu": Capabilities(streams=True),
+    "vllm": Capabilities(media=True, in_process=False),
+    "sglang": Capabilities(in_process=False),
+    "ollama": Capabilities(in_process=False),
+    "llamacpp": Capabilities(in_process=False),
+}
+
+
+class Capable:
+    """A backend's capabilities: those of its KIND (KIND_CAPS), or its own (_caps: vLLM's overlapping calls)."""
+    KIND = None
+
+    @property
+    def caps(self):
+        return self.__dict__.get("_caps") or KIND_CAPS[self.KIND]
+
+    @property
+    def streams(self):
+        return self.caps.streams
+
+    @property
+    def inflight(self):
+        return self.caps.inflight
+
+
+class EagerBackend(Capable):
+    KIND = "eager"
+
     # one forward at a time (text batches and media requests share _head_in), one media request at a time (the
     # processor's media memo); class defaults, so a backend built without __init__ (tests) has them too
     lock = threading.Lock()
     media_lock = threading.Lock()
     g4 = None  # basal/gemma4.py: the own Gemma 4 forward (shared prefixes, answer rows), None = the transformers forward
     sdpa_kernels = None  # eager_sdpa_kernels: the SDPA kernels of the transformers forward (None: every enabled one)
+    fla_configs = None  # Qwen3.5 on CUDA: fla's kernel configs "pinned" or "timed" (gdn_graph.eager_fla_configs)
 
     def __init__(self, model_dir, dtype="bfloat16", device=None, media=False, forward=None, ple_offload=False,
                  attn="math", adapter=None):
+        why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
         two_way = model_two_way(model_dir)  # basal.json "two_way": read as the model was trained (Gemma 4 only)
         iso = model_option_isolation(model_dir)  # basal.json "option_isolation": isolated option blocks (Gemma 4 only)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
@@ -155,6 +219,10 @@ class EagerBackend:
             # every new prompt length (H100, torch 2.11: 573 ms for a new length, 20 ms for a repeated one), so
             # a Qwen3 model and basal-2.0 in eager paid ~0.45 s a request
             torch.backends.cuda.enable_cudnn_sdp(False)
+            # a Qwen3.5 model: fla's kernel configs pinned as in --mode fast (timed at every start, the starts' answers
+            # differed: basal-omni-pico on an RTX PRO 6000 Blackwell, 12 of 36 answers identical between two starts)
+            from .gdn_graph import eager_fla_configs
+            self.fla_configs = eager_fla_configs(model_dir)
         from .gemma4 import is_gemma4
         if is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
@@ -165,7 +233,6 @@ class EagerBackend:
             torch.backends.cuda.enable_cudnn_sdp(False)
             # basal 2.3: the engine's own Gemma 4 forward (basal/gemma4.py) unless --eager-forward hf (or
             # BASAL_EAGER_FORWARD=hf), the transformers forward of 2.2.0
-            import os
             forward = forward or os.environ.get("BASAL_EAGER_FORWARD") or "basal"
             if forward not in EAGER_FORWARDS:
                 raise ValueError(f"eager forward {forward!r} (one of {', '.join(EAGER_FORWARDS)})")
@@ -311,17 +378,14 @@ class EagerBackend:
         self._forward(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=1)
         return self._codes(self._head_in[:, -1, :].float(), ids_list)
 
+    def _code_readout(self):
+        """The code readout of the output head (basal/readout.py), its fp32 rows cached on the backend."""
+        return CodeReadout(self.head, self.softcap, self.__dict__.setdefault("_wrows", {}))
+
     def _codes(self, h, ids_list):
-        out = []
-        for b, lid in enumerate(ids_list):  # softmax over the code rows = softmax over the codes of the full log-softmax
-            sel = torch.tensor(lid, device=h.device)
-            z = h[b] @ self.head.weight.index_select(0, sel).float().T
-            if self.head.bias is not None:
-                z = z + self.head.bias.index_select(0, sel).float()
-            if self.softcap:
-                z = torch.tanh(z / self.softcap) * self.softcap
-            out.append(torch.softmax(z, -1).tolist())
-        return out
+        """Hidden states [B, D] -> the probabilities over each prompt's codes, each prompt read alone (its numbers do not
+        depend on its batch), read back in one copy."""
+        return self._code_readout().probs_each(h, ids_list)
 
     def run_shared(self, groups, policy=None):
         if self.g4 is not None:  # Gemma 4: the shared prefix of each group once (SOAM)
@@ -330,10 +394,7 @@ class EagerBackend:
                 flat = self._codes(torch.stack([h for g in hid for h in g]).float(), [x for g in groups for x in g[1]])
         else:
             flat = self.run([p for g in groups for p in g[0]], [x for g in groups for x in g[1]])
-        out, j = [], 0
-        for g in groups:
-            out.append(flat[j: j + len(g[0])]); j += len(g[0])
-        return out
+        return _split(flat, groups)
 
 
 EAGER_FORWARDS = ("basal", "hf")
@@ -399,16 +460,22 @@ def gemma_fast_kernels():
     return None
 
 
+def resolve_attention(choice="auto", fp8=False):
+    """The kernel --attn names (auto: auto_attention) when it runs here, else ValueError; nothing is set."""
+    impl = auto_attention(fp8) if choice == "auto" else choice
+    why = attention_available(impl)
+    if why:
+        raise ValueError(f"--attn {impl}: {why}")
+    return impl
+
+
 def set_attention(choice="auto", fp8=False):
     """Choose the kernel of the causal forwards without a mask (plain prompts and the root pass of branched units):
     fa2 = torch SDPA's built-in FlashAttention 2, fa3 = FlashAttention 3 in SDPA's flash slot (torch's registry),
     fa4 = flash-attn-4 called directly, cudnn = SDPA's cuDNN kernel. Masked attention (the branch pass) and fp32 keep
     SDPA. Process-wide; call before any graph is captured. fp8: the model runs FP8 GEMMs (auto_attention).
     -> the attention in use."""
-    impl = auto_attention(fp8) if choice == "auto" else choice
-    why = attention_available(impl)
-    if why:
-        raise ValueError(f"--attn {impl}: {why}")
+    impl = resolve_attention(choice, fp8)
     if _ATTN["impl"] == "fa3" and impl != "fa3":
         torch.nn.attention.restore_flash_attention_impl()
     if impl == "fa3" and _ATTN["impl"] != "fa3":
@@ -888,29 +955,40 @@ class _VarlenTree(NamedTuple):
     fused: bool = False
 
 
+def _ranges(starts, ends):
+    """np.concatenate([np.arange(s, e) for s, e in zip(starts, ends)]) in one expansion (int64)."""
+    starts, ends = np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64)
+    lens = ends - starts
+    total = int(lens.sum())
+    return np.repeat(starts - (np.cumsum(lens) - lens), lens) + np.arange(total, dtype=np.int64)
+
+
 def _varlen_tree(seg, parents, roots, Lk, to_dev, fused=False):
     """seg [B, S] numpy: the block of every token below the root (0..; contiguous, flattened depth first; -1 =
     padding), parents: per row the parent block of every block (-1 = the root), roots: the root's tokens per row, Lk:
     the length of the root key / value buffers, fused: merge with _merge_fused -> _VarlenTree on the device (to_dev:
     host array -> device)."""
     B, S = seg.shape
-    qi, ki, cq, ck = [], [], [0], [0]
+    ks, ke, qs, qe, cq, ck = [], [], [], [], [0], [0]  # (start, end) of every query and key range, flat indices
     for r in range(B):
-        s = seg[r]
+        s, par, base = seg[r], parents[r], r * S
         n = int((s >= 0).sum())
         starts = np.flatnonzero(np.r_[True, s[1:n] != s[: n - 1]]) if n else np.zeros(0, dtype=np.int64)
-        runs = list(zip(starts.tolist(), np.r_[starts[1:], n].tolist()))
-        span = {int(s[a]): (a, b) for a, b in runs}
-        for a, b in runs:
-            keys, p = [np.arange(a, b)], parents[r][int(s[a])]
+        runs = list(zip(starts.tolist(), np.r_[starts[1:], n].tolist(), s[starts].tolist()))
+        span = {x: (a, b) for a, b, x in runs}
+        for a, b, x in runs:
+            chain, p = [], par[x]
             while p >= 0:
-                keys.insert(0, np.arange(*span[p]))
-                p = parents[r][p]
-            ki.append(r * S + np.concatenate(keys))
-            qi.append(r * S + np.arange(a, b))
+                chain.append(span[p])
+                p = par[p]
+            m = b - a
+            for pa, pb in reversed(chain):  # ancestors' tokens first, then the block's own
+                ks.append(base + pa); ke.append(base + pb); m += pb - pa
+            ks.append(base + a); ke.append(base + b)
+            qs.append(base + a); qe.append(base + b)
             cq.append(cq[-1] + b - a)
-            ck.append(ck[-1] + len(ki[-1]))
-    qi, ki = np.concatenate(qi), np.concatenate(ki)
+            ck.append(ck[-1] + m)
+    qi, ki = _ranges(qs, qe), _ranges(ks, ke)
     i32 = lambda x: to_dev(np.asarray(x, dtype=np.int32))  # noqa: E731
     return _VarlenTree(i32(np.arange(B + 1) * S), i32(np.arange(B + 1) * Lk), i32(roots), to_dev(qi), to_dev(ki),
                        i32(cq), i32(ck), int(np.diff(cq).max()), int(np.diff(ck).max()), len(qi) == B * S, fused)
@@ -948,6 +1026,20 @@ def _cascade_varlen(q, k, v, kp, vp, tree, scale):
     return (_merge_fused() if tree.fused else _merge_attention)(o_r, l_r, o_b, l_b).view(B, S, H, d)
 
 
+def compile_llama(fn, **kw):
+    """torch.compile for the compiled functions of the graph engine's Llama forward (the forwards, the per-layer step,
+    the lean layer, the early-exit segments, the cascade's merge), with Inductor's pointwise autotuning off: each
+    pointwise kernel takes its first candidate config, untimed. Timed, a kernel's block shapes are within noise of each
+    other, and some of them give other last bits: run on the same inputs, 6 of 28 of basal-2.0-mini's pointwise kernels
+    (the fused rotary embeddings) changed a few elements with the block shape (H100, torch 2.11). So each cold start
+    kept other shapes and could land in another answer set: 3 sets in 4 starts of basal-2.0-mini on an H100, and giving
+    a start the configs another start had timed gave that start's answers byte for byte. BASAL_POINTWISE_AUTOTUNE=1:
+    timed, as before."""
+    if os.environ.get("BASAL_POINTWISE_AUTOTUNE") == "1":
+        return torch.compile(fn, **kw)
+    return torch.compile(fn, options={"triton.autotune_pointwise": False}, **kw)
+
+
 @functools.cache
 def _merge_fused():
     """_merge_attention compiled for _cascade_varlen (dynamic shapes; a GraphBackend that compiles, with Triton): one
@@ -955,7 +1047,7 @@ def _merge_fused():
     which the uncompiled pass 2 launched one by one: on a fast GPU the GPU then waits for the host, and basal-2.0-mini's
     40-question requests ran 0.90x as fast as the dense pass on an H100 (#39). The same operations in the same order in
     fp32 (Inductor's exp is libdevice's, as ATen's). GraphBackend._warm_cascade compiles it at start-up."""
-    return torch.compile(_merge_attention, dynamic=True, fullgraph=True)
+    return compile_llama(_merge_attention, dynamic=True, fullgraph=True)
 
 
 def _layer_call(layer, h, mask, pe, pos, kv):
@@ -1009,6 +1101,9 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
 
 KV_GROUP = 128  # low-bit state cache: tokens per group of a key channel
 KV_GROUP_D = 64  # and channels per group of a value token
+# kv_quant_layers: layers stacked per call, up to this many bytes of keys (or values); the stack and kv_quant's float32
+# temporaries are a few times this per store (16 MB: ~0.1 GB, where 64 MB took ~0.45 GB on a long state)
+KV_STACK_BYTES = 16 << 20
 
 
 @torch.no_grad()
@@ -1052,6 +1147,108 @@ def kv_dequant(e, bits, keys):
     return (q.view(H, T, D // G, G).float() * step.float() + lo.float()).view(H, T, D).to(dtype)
 
 
+class GraphOptions(NamedTuple):
+    """GraphBackend's options as graph_options resolved them."""
+    two_way: dict           # basal.json "two_way" limits, or None
+    batches: str
+    fp8_checkpoint: bool    # a ModelOpt FP8 checkpoint (its weights are FP8 as stored)
+    fp8_scaling: str
+    attn: str               # the kernel of the causal forwards (resolve_attention)
+
+
+def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="auto", lean=False, tree="dense",
+                  state_cache_gb=0, prefix=False, batches="default", readout_layer="off", template="off",
+                  gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu"):
+    """Every check of GraphBackend's options that needs no weights, in one pure function (ValueError with the reason;
+    only the model's config / basal.json and what this machine runs are read): recurrent models, two-way reading, the
+    quantisations, --compile-scope layer, --fp8-scaling / --fp8-bf16-layers, --quant-load, --attn, --batches compact and
+    --gemma-attn. -> GraphOptions, the values the engine then applies."""
+    from . import gemma4_graph
+    what = recurrent_layers(model_dir)
+    if what:
+        from .gdn_graph import is_gdn
+        raise ValueError(recurrent_refused(model_dir, what, is_gdn(model_dir)))
+    two_way = model_two_way(model_dir)
+    if two_way:
+        why = graph_two_way_refused(model_dir, state_cache_gb, prefix, batches, lean, tree, readout_layer, template)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
+        batches = "default" if batches == "auto" else batches
+    if quant == "fp8" and fp8_refused():
+        raise ValueError(fp8_refused())
+    if quant == "int8":
+        from .int8block import int8_refused
+        if int8_refused():
+            raise ValueError(int8_refused())
+    gemma = gemma4_graph.is_gemma4_dir(model_dir)
+    ckpt = modelopt_fp8(model_dir)
+    if compile == "layer":  # measured on the bf16 Llama forward only
+        what = "FP8 / NVFP4 weights" if quant or ckpt else "Gemma 4" if gemma else "--lean" if lean else None
+        if what:
+            raise ValueError(f"--compile-scope layer: the bf16 Llama forward only, not {what}")
+    fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma, ckpt)
+    if fp8_scaling == "block" and (quant != "fp8" or not gemma):
+        raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4) only")
+    if fp8_bf16_layers is not None and fp8_bf16_layers < 0:
+        raise ValueError(f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers")
+    if gemma and (fp8_scaling == "block" or quant in ("nvfp4", "int8")):
+        why = omni_quant_refused(model_dir, quant, nvfp4_amax)
+        if why:
+            raise ValueError(why)
+    if quant == "int8" and not gemma:
+        raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4)")
+    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma, ckpt)
+    if why:
+        raise ValueError(why)
+    # the kernel of the causal forwards (--attn; auto keeps FlashAttention 2 for FP8 GEMMs; Gemma 4 picks its own)
+    impl = resolve_attention(attn, fp8=ckpt or quant == "fp8" and fp8_scaling != "block")
+    if batches == "compact" and impl != "fa3":
+        flex = gemma_attn == "flex" or gemma_attn == "auto" and compile and gemma_fast_kernels() == "flex"
+        why = (None if flex else GEMMA_COMPACT) if gemma else torch_varlen_available(getattr(torch, dtype))
+        if why:
+            raise ValueError(compact_refused(why))
+    if gemma_attn in ("flex", "fa3") and attention_available("flex") and gemma:
+        raise ValueError(f"--gemma-attn {gemma_attn}: {attention_available('flex')}")  # fa3: flex in global layers
+    return GraphOptions(two_way, batches, ckpt, fp8_scaling, impl)
+
+
+def kv_quant_layers(kv, bits):
+    """kv_quant of every layer's keys and values ([(K, V)] per layer), the layers of one shape and dtype stacked into
+    one call per KV_STACK_BYTES (kv_quant's float32 temporaries are a few times the stacked bytes: a long state's
+    store stays within the memory the per-layer calls needed, give or take one chunk): kv_quant's groups never span
+    heads, so each layer's codes, steps and lows are those of the layer alone (and 4-bit pairs never span layers: head
+    sizes are even), in a few dozen kernel launches instead of 16-18 per tensor and layer (basal-2.0-4.5B: 1,920 per
+    store) -> (number of layers, [(layer indices, keys' kv_quant, values' kv_quant)])."""
+    groups = {}
+    for i, (k, v) in enumerate(kv):
+        groups.setdefault((tuple(k.shape), k.dtype, tuple(v.shape), v.dtype), []).append(i)
+    out = []
+    for (ks, _, vs, _), idx in groups.items():
+        per = max(t.numel() * t.element_size() for t in kv[idx[0]])  # bytes of one layer's keys or values
+        step = max(1, KV_STACK_BYTES // max(per, 1))
+        for c in range(0, len(idx), step):
+            part = idx[c: c + step]
+            if len(part) == 1:  # a layer larger than the stack bytes goes alone, without torch.stack's copy
+                K, V = kv[part[0]]
+            else:
+                K = torch.stack([kv[i][0] for i in part]).view(len(part) * ks[0], *ks[1:])
+                V = torch.stack([kv[i][1] for i in part]).view(len(part) * vs[0], *vs[1:])
+            out.append((part, kv_quant(K, bits, True), kv_quant(V, bits, False)))
+    return len(kv), out
+
+
+def kv_dequant_layers(e, bits):
+    """kv_quant_layers' entry -> [(K, V)] per layer in their dtype (views of one dequantised tensor per group)."""
+    n, groups = e
+    out = [None] * n
+    for idx, kq, vq in groups:
+        K, V = kv_dequant(kq, bits, True), kv_dequant(vq, bits, False)
+        K, V = K.view(len(idx), -1, *K.shape[1:]), V.view(len(idx), -1, *V.shape[1:])
+        for j, i in enumerate(idx):
+            out[i] = (K[j], V[j])
+    return out
+
+
 class StateCache:
     """Keys and values of request states (the root of a unit cut at the state boundary: template and state), keyed by a
     hash of their token ids, kept on the GPU within a byte budget with least-recently-used eviction. A request whose
@@ -1091,6 +1288,7 @@ class StateCache:
         t = np.asarray(tokens, dtype=np.int64)
         blocks = self._blocks(t)
         rejected = set() if usable is not None else ()
+        best = None
         with self.lock:
             for i in range(len(blocks) - 1, -1, -1):
                 keys = self.index.get(blocks[i])
@@ -1111,8 +1309,9 @@ class StateCache:
                     diff = np.nonzero(own[start:n] != t[start:n])[0]
                     m = start + int(diff[0]) if len(diff) else n
                     if m > matched:
-                        kv = self._unpack(kv)  # (2.5: an 8-bit entry in its dtype, for the check and the caller)
-                        if usable is not None and not usable(kv, m, len(own)):
+                        # the check reads the stored shapes only: an 8 / 4-bit entry is dequantised once, for the
+                        # winner, after the lock (2.5.3 dequantised every improving candidate under it)
+                        if usable is not None and not usable(self._shapes(kv), m, len(own)):
                             rejected.add(key)
                             continue
                         best, matched = (key, kv, m, len(own)), m
@@ -1121,8 +1320,24 @@ class StateCache:
                 if best is not None:
                     self.entries.move_to_end(best[0])
                     self.prefix_hits += use is None or bool(use(best[0]))
-                    return best
-            return None
+                    break
+            else:
+                return None
+        return (best[0], self._unpack(best[1]), best[2], best[3])
+
+    def _shapes(self, kv):
+        """A stored entry as usable() reads it: its tensors (16 bits), or stand-ins with each layer's shapes only (8 / 4
+        bits: kv_quant keeps the shape of a stack, layers of one stack alike)."""
+        if self.bits == 16:
+            return kv
+        from types import SimpleNamespace
+        n, stacks = kv
+        out = [None] * n
+        for idx, kq, vq in stacks:
+            k, v = (SimpleNamespace(shape=(s[0] // len(idx), *s[1:])) for s in (kq[3], vq[3]))
+            for i in idx:
+                out[i] = (k, v)
+        return out
 
     def _drop(self, key):
         """Removes an entry and its blocks from the index (lock held)."""
@@ -1160,8 +1375,8 @@ class StateCache:
         """Stores a state's keys / values; with its token ids (tokens) it is also found by states that begin with it.
         replaces: the key of an entry this one extends to its end (an agent loop keeps one entry, not one per step)."""
         if self.bits != 16:
-            kv = [(kv_quant(k, self.bits, True), kv_quant(v, self.bits, False)) for k, v in kv]
-            size = sum(t.numel() * t.element_size() for e in kv for x in e for t in x[:3])
+            kv = kv_quant_layers(kv, self.bits)
+            size = sum(t.numel() * t.element_size() for _, kq, vq in kv[1] for x in (kq, vq) for t in x[:3])
         else:
             size = sum(k.nbytes + v.nbytes for k, v in kv)  # torch tensors and MLX arrays alike
         if size > self.budget:
@@ -1191,7 +1406,7 @@ class StateCache:
         """A stored entry's keys / values in their dtype (dequantised for 8 / 4 bits)."""
         if self.bits == 16:
             return kv
-        return [(kv_dequant(k, self.bits, True), kv_dequant(v, self.bits, False)) for k, v in kv]
+        return kv_dequant_layers(kv, self.bits)
 
     def stats(self, blocking=True):
         """A CPU-only snapshot; nonblocking readers get None while the cache is busy."""
@@ -1267,6 +1482,8 @@ class GraphBackend(EagerBackend):
     lean, flex = None, False      # the lean layer (basal/lean.py) and its FlexAttention pass 2, when enabled
     state_cache = None            # StateCache: keys / values of request states, reused across requests
     gemma = None                  # basal/gemma4_graph.py: the forward of a Gemma 4 model (basal-omni)
+    shared = True                 # prompts sharing a prefix packed together (the prefix trie, SOAM)
+    two_way = None                # basal.json "two_way" of a two-way model: each prompt a row of its own
     softcap = None                # the model's final logit softcap (Gemma), applied to the fp32 code logits
     _out = None                   # Llama graphs: the output buffers their captures share (_shared_out)
     _side = None                  # the stream the captures warm up on (one: each new stream pins a cuBLAS workspace)
@@ -1295,25 +1512,12 @@ class GraphBackend(EagerBackend):
                  global_attn="flex", adapter=None):
         if compile:
             persist_compile_cache()  # before anything compiles
-        what = recurrent_layers(model_dir)  # before anything is loaded
-        if what:
-            from .gdn_graph import is_gdn
-            raise ValueError(recurrent_refused(model_dir, what, is_gdn(model_dir)))
+        # every option checked before anything is loaded (graph_options); then the process-wide settings
+        opt = graph_options(model_dir, dtype, quant, compile, attn, lean, tree, state_cache_gb, prefix, batches,
+                            readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load)
         # basal.json "two_way" (a model trained with two-way reading): every prompt is a plain row of its own, read
         # two-way in the global layers where it fits the limits (Gemma4Graph._plain_masks), nothing shared or cached
-        self.two_way = model_two_way(model_dir)
-        if self.two_way:
-            why = graph_two_way_refused(model_dir, state_cache_gb, prefix, batches, lean, tree, readout_layer,
-                                        template)
-            if why:
-                raise ValueError(f"{model_dir}: {why}")
-            batches = "default" if batches == "auto" else batches
-        if quant == "fp8" and fp8_refused():
-            raise ValueError(fp8_refused())
-        if quant == "int8":
-            from .int8block import int8_refused
-            if int8_refused():
-                raise ValueError(int8_refused())
+        self.two_way, batches = opt.two_way, opt.batches
         torch.backends.cuda.enable_cudnn_sdp(False)  # before capture: a captured graph keeps its attention kernel
         from . import gemma4_graph
         # every captured graph keeps its own cuBLAS workspace (32 MB on an H100): basal-omni-1.1-max's ~400 graphs held
@@ -1323,40 +1527,10 @@ class GraphBackend(EagerBackend):
         # handle is made, so set before any GEMM; a value the user set is kept, and --deterministic has set :4096:8 before
         # (deterministic cuBLAS needs it)
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:2")
-        self.fp8_checkpoint = modelopt_fp8(model_dir)  # the -FP8 repositories: FP8 weights with static scales
-        if compile == "layer":  # measured on the bf16 Llama forward only (refused before the weights are loaded)
-            what = ("FP8 / NVFP4 weights" if quant or self.fp8_checkpoint else
-                    "Gemma 4" if gemma4_graph.is_gemma4_dir(model_dir) else "--lean" if lean else None)
-            if what:
-                raise ValueError(f"--compile-scope layer: the bf16 Llama forward only, not {what}")
-        fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma4_graph.is_gemma4_dir(model_dir), self.fp8_checkpoint)
-        if fp8_scaling == "block" and (quant != "fp8" or not gemma4_graph.is_gemma4_dir(model_dir)):
-            raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4) only")
-        if fp8_bf16_layers < 0:
-            raise ValueError(f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers")
-        if gemma4_graph.is_gemma4_dir(model_dir) and (fp8_scaling == "block" or quant in ("nvfp4", "int8")):
-            why = omni_quant_refused(model_dir, quant, nvfp4_amax)
-            if why:
-                raise ValueError(why)
+        self.fp8_checkpoint, fp8_scaling = opt.fp8_checkpoint, opt.fp8_scaling
         self.fp8_scaling, self.fp8_bf16_layers = fp8_scaling, fp8_bf16_layers
-        if quant == "int8" and not gemma4_graph.is_gemma4_dir(model_dir):
-            raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4)")
-        why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma4_graph.is_gemma4_dir(model_dir),
-                                 self.fp8_checkpoint)
-        if why:
-            raise ValueError(why)
         self.graph_memory = graph_memory_bytes(graph_memory_gb)
-        # likewise: the kernel of the causal forwards (--attn; auto keeps FlashAttention 2 for FP8 GEMMs; the Gemma 4
-        # forward picks its own kernels, --gemma-attn)
-        self.attn = set_attention(attn, fp8=self.fp8_checkpoint or quant == "fp8" and fp8_scaling != "block")
-        if batches == "compact" and self.attn != "fa3":  # refused before the weights are loaded
-            flex = gemma_attn == "flex" or gemma_attn == "auto" and compile and gemma_fast_kernels() == "flex"
-            why = ((None if flex else GEMMA_COMPACT) if gemma4_graph.is_gemma4_dir(model_dir)
-                   else torch_varlen_available(getattr(torch, dtype)))
-            if why:
-                raise ValueError(compact_refused(why))
-        if gemma_attn in ("flex", "fa3") and attention_available("flex") and gemma4_graph.is_gemma4_dir(model_dir):
-            raise ValueError(f"--gemma-attn {gemma_attn}: {attention_available('flex')}")  # fa3: flex in global layers
+        self.attn = set_attention(opt.attn)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
         if self.fp8_checkpoint:
@@ -1407,7 +1581,7 @@ class GraphBackend(EagerBackend):
         if self.compact and self.gemma is not None:  # its forward reads out at one row per prompt
             self.fwd_c, self.readout_layer = self.gemma.forward_compact, True
         elif self.compact:
-            self.fwd_c = torch.compile(self._forward_compact, dynamic=True) if compile else self._forward_compact
+            self.fwd_c = compile_llama(self._forward_compact, dynamic=True) if compile else self._forward_compact
             last = self.model.model.layers[-1]
             self.readout_layer = readout_layer in ("on", "auto") and type(last).__name__ == "LlamaDecoderLayer" \
                 and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
@@ -1423,9 +1597,17 @@ class GraphBackend(EagerBackend):
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
         if warm:
-            self.warm()
-        self.one_forward = self._one_forward_tokens()
+            self.warm()  # (sets one_forward before its long-shape warm-up)
+        if not (warm and self.__dict__.get("one_forward")):
+            self.one_forward = self._one_forward_tokens()
         self._shape_line()
+
+    def _init_packing(self, dev, shared=True):
+        """The packing state of an engine that runs its own forwards over GraphBackend's packing (the prefix trie, SOAM,
+        token-budget chunks, the code readout) without GraphBackend.__init__ (mps, gguf, strix, tpu), set explicitly:
+        the device, whether prefixes are shared, and none of the CUDA graph engine's caches or readings."""
+        self.dev, self.shared, self._wrows = dev, shared, {}
+        self.graphs, self.compact, self.prefix, self.state_cache, self.two_way = {}, False, False, None, None
 
     def _gemma_init(self, kernels, quant, compile, merge, fp8_scaling="row", fp8_bf16_layers=0, nvfp4_amax=None,
                     nvfp4_scope="all", global_attn="flex"):
@@ -1511,10 +1693,10 @@ class GraphBackend(EagerBackend):
             # pass 2 stays uncompiled: compiled graphs for its (rows, branch length, root length) grid took minutes
             # to capture; its graphs replay the normal forward
             if compile == "layer":  # --compile-scope layer: one compiled layer function (_forward_by_layer)
-                self._layer_step = torch.compile(_layer_call, dynamic=True)
+                self._layer_step = compile_llama(_layer_call, dynamic=True)
                 self.fwd = self._forward_by_layer
             else:
-                self.fwd = torch.compile(self._forward, dynamic=True)
+                self.fwd = compile_llama(self._forward, dynamic=True)
 
     @property
     def _dtype(self):
@@ -1572,6 +1754,22 @@ class GraphBackend(EagerBackend):
             # compact rows hold no keys / values, but their activations and graph pool grow with the row: 31B with
             # compact rows of 12,288 tokens ran out of memory in warm-up (12.5 GB of graph pool, 20 Oct)
             self.COMPACT_LENS = [x for x in self.COMPACT_LENS if x <= self.TOKEN_BUDGET]
+
+    def _prefix_graph_shapes(self):
+        """(rows, branch tokens, root length) of the pass-2 graphs over cached template prefixes (--prefix-cache); Gemma 4:
+        only those whose rows x root fit the key / value buffer, which _fit_grid may have shrunk below them (the Llama
+        buffer holds them all, _kv_tokens)."""
+        out = [(b, S, L) for L in self.LENS if L <= self.PREFIX_ROOT for S in self.PREFIX_SFX for b in self.PREFIX_ROWS
+               if b * S <= self.TOKEN_BUDGET]
+        return [x for x in out if self.gemma is None or x[0] * x[2] <= self._kv_tokens()]
+
+    def _prefix_rows(self):
+        """Most short requests per forward over cached template prefixes: PREFIX_ROWS[-1], and for Gemma 4 no more rows
+        of the longest such root than its key / value buffer holds."""
+        if self.gemma is None:
+            return self.PREFIX_ROWS[-1]
+        L = next((x for x in self.PLAIN_LENS if x >= self.PREFIX_ROOT), self.PREFIX_ROOT)
+        return max(1, min(self.PREFIX_ROWS[-1], self._kv_tokens() // L))
 
     def _kv_tokens(self):
         """Tokens of the key / value buffer: the largest plain graph and the largest captured pass-2 graph's rows over
@@ -1694,11 +1892,8 @@ class GraphBackend(EagerBackend):
                         if b * S <= self.TOKEN_BUDGET and self._pass2_ok(b, L):
                             self._graph_sfx(b, S, L)
             if self.prefix:  # pass 2 of short requests over a cached template prefix
-                for L in (x for x in self.LENS if x <= self.PREFIX_ROOT):
-                    for S in self.PREFIX_SFX:
-                        for b in self.PREFIX_ROWS:
-                            if b * S <= self.TOKEN_BUDGET:
-                                self._graph_sfx(b, S, L)
+                for b, S, L in self._prefix_graph_shapes():
+                    self._graph_sfx(b, S, L)
             if self.gemma is not None:
                 self._capture_deferred()
                 self._warm_long_sfx()
@@ -1710,6 +1905,9 @@ class GraphBackend(EagerBackend):
         cfg = self.model.config
         cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg  # Gemma 4: the decoder's settings
         if getattr(cfg, "max_position_embeddings", 0) >= n + 8:
+            # the longest state run as one forward, from the memory the graphs left: set first, so the long shapes warm
+            # up the path a request of their length takes (one forward, not chunks)
+            self.one_forward = self._one_forward_tokens()
             root = [self.tok.pad_token_id] * n
             self.run_shared([([root + [5]], [[10, 11]])] + ([([root + [5, 6], root + [6, 5]], [[10, 11], [10, 11]])]
                                                              if self.shared else []))
@@ -2204,7 +2402,7 @@ class GraphBackend(EagerBackend):
         ids = torch.full((b, L), self.tok.pad_token_id, dtype=torch.long, device=self.dev)
         if self.gemma is not None:
             ro = torch.zeros((b, 1), dtype=torch.long, device=self.dev)
-            if getattr(self, "two_way", None):  # and each row's last token when it is read two-way, else -1
+            if self.two_way:  # and each row's last token when it is read two-way, else -1
                 twl = torch.full((b,), -1, dtype=torch.long, device=self.dev)
                 gemma = self.gemma
                 return self._capture(key, lambda i, kv, r, w: gemma.forward(i, kv, r, twl=w), ids,
@@ -2341,12 +2539,22 @@ class GraphBackend(EagerBackend):
         text for its option orders) are computed once; positions are each token's index in its own prompt. cut: the
         root block ends after this many tokens (the state prefix of a request, the unit of the state cache) when every
         prompt is longer."""
-        import os
         ids, pos, seg, parent, last = [], [], [], [], [None] * len(toks)
-        cut = cut if cut and all(len(t) > cut for t in toks) and len({tuple(t[:cut]) for t in toks}) == 1 else None
+
+        def common(members, start):
+            """Tokens the members share from `start` on: the common prefix of all of them is that of their least and
+            greatest (list order), found by binary search over slice comparisons (os.path.commonprefix walked it in a
+            Python loop, token by token: 6k-token states over hundreds of prompts in rank / compress requests)."""
+            if len(members) == 1:
+                return len(toks[members[0]]) - start
+            seqs = [toks[m] for m in members] if start == 0 else [toks[m][start:] for m in members]
+            return shared_length(min(seqs), max(seqs))
+
+        if not cut or not (all(len(t) > cut for t in toks) and (len(toks) == 1 or common(range(len(toks)), 0) >= cut)):
+            cut = None  # (a cut of 0 is none, as before)
 
         def build(members, start, par):
-            end = start + len(os.path.commonprefix([toks[m][start:] for m in members]))
+            end = start + common(members, start)
             if par == -1 and cut is not None:
                 end = min(end, cut)
             blk = len(parent)
@@ -2368,32 +2576,25 @@ class GraphBackend(EagerBackend):
             build(ms, 0, -1)
         return ids, pos, seg, last, parent
 
+    def _code_readout(self):
+        return CodeReadout(self.model.lm_head, self.softcap, self._wrows, self._to_dev)
+
     def _rows(self, lids):
-        """Answer-row slice of the LM head for the letters in lids, and each readout's column indices (padded, masked).
-        softmax over the letters of the full log-softmax equals softmax over these rows' logits (row-only readout). The
-        rows are kept in fp32: the code logits are computed in fp32 from the hidden state (bf16 logits of magnitude
-        16-32 have steps of 0.125, which clumps the probabilities)."""
-        key = tuple(sorted({i for ids in lids for i in ids}))
-        if key not in self._wrows:
-            self._wrows[key] = self.model.lm_head.weight.index_select(0, self._to_dev(torch.tensor(key))).float()
-        col = {t: j for j, t in enumerate(key)}
-        K = max(map(len, lids))
-        idx = self._to_dev(torch.tensor([[col[i] for i in ids] + [0] * (K - len(ids)) for ids in lids]))
-        pad = self._to_dev(torch.tensor([[False] * len(ids) + [True] * (K - len(ids)) for ids in lids]))
-        return self._wrows[key], idx, pad
+        """The fp32 code rows (and bias) of the LM head for the codes in lids, each readout's columns into them and their
+        padding (basal/readout.py: the softmax over these rows' logits equals the softmax over the codes of the full
+        log-softmax)."""
+        return self._code_readout().rows(lids)
 
     def _letters(self, z, idx, pad, lids):
-        p = torch.softmax(z.float().gather(1, idx).masked_fill(pad, float("-inf")), -1).tolist()  # one device sync
+        p = CodeReadout.probs_of(z, idx, pad).tolist()  # one device sync
         return [row[: len(ids)] for row, ids in zip(p, lids)]
 
     def _code_logits(self, h, W):
-        """fp32 logits of the code rows W from normalised hidden states h, with the model's final softcap (Gemma)."""
-        z = h.float() @ W.T
-        return torch.tanh(z / self.softcap) * self.softcap if self.softcap else z
+        """fp32 logits of the code rows W (_rows) from normalised hidden states h, the model's final softcap once."""
+        return self._code_readout().logits(h, W)
 
     def _readout(self, h, lids):
-        W, idx, pad = self._rows(lids)
-        return self._letters(self._code_logits(h, W), idx, pad, lids)  # last_hidden_state is already normalised
+        return self._code_readout().probs(h, lids)  # last_hidden_state is already normalised
 
     def _host_rows(self, packs, idx, b, L):
         """Packed rows -> padded host arrays ids / positions / block ids [b, L], readout rows and columns, and the
@@ -2414,14 +2615,6 @@ class GraphBackend(EagerBackend):
         pos.copy_(self._to_dev(h_pos), non_blocking=True)
         mask.copy_(self._mask_from_seg(self._to_dev(h_seg), parents))
         return self._to_dev(torch.tensor(rows)), self._to_dev(torch.tensor(cols))
-
-    def _eager_shared(self, pack, lids):
-        """Readout of one packed row in a single eager masked forward (the reference for the masked graphs)."""
-        t, pp, sg, last, par = pack
-        h = self._forward_masked(torch.tensor([t], device=self.dev),
-                                 self._mask_from_seg(torch.tensor([sg], device=self.dev), [par]),
-                                 torch.tensor([pp], device=self.dev))[0, last]
-        return self._readout(h, lids)
 
     def _plain_hidden(self, packs, idx):
         """Single-prompt units -> hidden states at their readout positions (a plain graph, or an eager forward without
@@ -2788,15 +2981,15 @@ class GraphBackend(EagerBackend):
         units = []
         for k, g in enumerate(groups):
             prompts, lids = g[0], g[1]
-            cut = g[2] if len(g) > 2 and getattr(self, "state_cache", None) is not None else None
+            cut = g[2] if len(g) > 2 and self.state_cache is not None else None
             toks = self.encode(prompts)
-            if getattr(self, "two_way", None):  # each prompt alone, flagged where it is read two-way
+            if self.two_way:  # each prompt alone, flagged where it is read two-way
                 for a, (tk, x, tw) in enumerate(zip(toks, lids, two_way_rows(toks, self.two_way))):
                     pk = _Rows(self._pack([tk]))
                     pk.two_way = tw
                     units.append((pk, [x], k, a))
                 continue
-            if not getattr(self, "shared", True):
+            if not self.shared:
                 units += [(self._pack([tk]), [x], k, a) for a, (tk, x) in enumerate(zip(toks, lids))]
                 continue
             todo = [(0, len(toks))]
@@ -2818,8 +3011,8 @@ class GraphBackend(EagerBackend):
         return res
 
     # -- public calls --------------------------------------------------------------------------------------------
-    streams = True  # run_shared(..., done=callback) reports every group as soon as its forwards are read out
-    inflight = 2    # calls the server may run at once: one call's host work overlaps the other's forwards
+    KIND = "graph"  # streams (run_shared(..., done=callback) reports every group as soon as its forwards are read out)
+    # and two calls in flight (one call's host work overlaps the other's forwards): KIND_CAPS
     # a forward's input copies, replay and readout are enqueued by one call at a time, all on the device's default
     # stream (every thread's current stream; nothing here sets another), so the graphs' static inputs, the key / value
     # buffer and the shared graph outputs (_shared_out) are reused only after the previous call's reads, in launch order
@@ -2858,7 +3051,7 @@ class GraphBackend(EagerBackend):
                          and len(packs[k][0]) - packs[k][2].index(1) <= self.PREFIX_SFX[-1]]
                 rest = [len(packs[k][0]) - packs[k][2].index(1) for k in short]
                 out += [([short[j] for j in idx], kind) for idx in self._chunks(rest, self.PREFIX_SFX, None,
-                                                                                self.PREFIX_ROWS[-1])]
+                                                                                self._prefix_rows())]
                 tree = [k for k in tree if k not in set(short)]
             roots = [packs[k][2].index(1) for k in tree]
             rest = [len(packs[k][0]) - r for k, r in zip(tree, roots)]
@@ -2909,7 +3102,7 @@ class GraphBackend(EagerBackend):
                 else:
                     h = self._tree_hidden(packs, idx, [keys[k] for k in idx], [hits.get(k) for k in idx])
                 W, cols, pad = self._rows([x for k in idx for x in units[k][1]])
-                p = torch.softmax(self._code_logits(h, W).gather(1, cols).masked_fill(pad, float("-inf")), -1)
+                p = CodeReadout.probs_of(self._code_logits(h, W), cols, pad)
                 if cuda:
                     host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
                     host.copy_(p, non_blocking=True)
@@ -3002,7 +3195,7 @@ class ExitGraphBackend(GraphBackend):
     chunk stops there (a batch stops only as a whole). `policy` selects the thresholds per request: "off" = always the
     final layer, or an agreement level calibrated in advance ("0.999", "0.995", "0.99", "0.98")."""
 
-    streams, inflight = False, 1  # its own run_shared: no early readouts, one call at a time
+    KIND = "exit"  # its own run_shared: no early readouts, one call at a time (KIND_CAPS)
 
     LENS = [128, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 3072]
     BATCHES = [1, 2, 4, 8, 16, 32]
@@ -3016,6 +3209,12 @@ class ExitGraphBackend(GraphBackend):
         th = json.loads((hd / "thresholds.json").read_text(encoding="utf-8"))
         self.policies = {k: {int(L): t for L, t in v["taus"].items() if t <= 1.0} for k, v in th["levels"].items()}
         self.policies["off"] = {}
+        if default_policy not in self.policies:  # (else every request without its own policy failed)
+            raise ValueError(f"--early-exit {default_policy}: not a level of {hd / 'thresholds.json'} (one of "
+                             f"{', '.join(sorted(self.policies))})")
+        missing = sorted({L for pol in self.policies.values() for L in pol} - {int(L) for L in ck["layers"]})
+        if missing:
+            raise ValueError(f"{hd}: thresholds for layers without an exit head in heads.pt: {missing}")
         self.default_policy = default_policy
         self.exits = sorted({L for pol in self.policies.values() for L in pol})
         H = self.model.config.hidden_size
@@ -3028,8 +3227,11 @@ class ExitGraphBackend(GraphBackend):
         if compile:
             import torch._dynamo as dynamo
             dynamo.config.cache_size_limit = 64
-            self.segs = [torch.compile(f, dynamic=True) for f in self.segs]
+            self.segs = [compile_llama(f, dynamic=True) for f in self.segs]
         self.stats = {}
+        self._kv = None  # its segments read whole masked rows: the key / value buffer of pass 1 is never used
+        if self.dev.type == "cuda":
+            torch.cuda.empty_cache()
         for L in self.LENS:
             for b in self.BATCHES:
                 if b * L <= self.TOKEN_BUDGET or b == 1:
@@ -3106,13 +3308,13 @@ class ExitGraphBackend(GraphBackend):
                 g.replay()
                 if s < len(self.exits) and self.exits[s] in taus:
                     Lx = self.exits[s]
-                    z = self.heads[str(Lx)](outs[s][ri, ci]).to(W.dtype) @ W.T
+                    z = self._code_logits(self.heads[str(Lx)](outs[s][ri, ci]), W)
                     p = torch.softmax(z.float().gather(1, cols).masked_fill(pad, float("-inf")), -1)
                     if float(p.max(-1).values.min()) >= taus[Lx]:
                         probs, depth = [row[: len(x)] for row, x in zip(p.tolist(), lids)], Lx
                         break
             if probs is None:
-                probs = self._letters(outs[-1][ri, ci].float() @ W.T, cols, pad, lids)
+                probs = self._letters(self._code_logits(outs[-1][ri, ci], W), cols, pad, lids)
             key = (policy or self.default_policy, depth)
             self.stats[key] = self.stats.get(key, 0) + len(idx)
             j = 0
@@ -3127,7 +3329,7 @@ class MPSBackend(GraphBackend):
     request's state is then computed once instead of once per prompt as in EagerBackend. Rows are padded on the right
     to the longest packed row of the chunk."""
 
-    streams, inflight = False, 1  # its own run_shared: no early readouts, one call at a time
+    KIND = "mps"  # its own run_shared: no early readouts, one call at a time (KIND_CAPS)
 
     def __new__(cls, model_dir=None, *args, **kwargs):
         """MPSBackend(model_dir, ...) of a Qwen3.5 model with prefix sharing is refused (gdn_mps_refused) before
@@ -3149,9 +3351,12 @@ class MPSBackend(GraphBackend):
         mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
         device = device or ("mps" if mps else "cpu")
         EagerBackend.__init__(self, model_dir, dtype, device, adapter=adapter)
-        self.dev = torch.device(device)
-        self.shared = shared
-        self._wrows = {}
+        cfg = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
+        if shared and self.g4 is None and has_sliding_window(cfg):
+            raise ValueError(f"{model_dir}: --mode mps shares prefixes through one mask of the transformers forward, which "
+                             "every layer reads as it is: the sliding-window layers would read whole states. Use the "
+                             "engine's own Gemma 4 forward (--eager-forward basal, the default) or --mode eager")
+        self._init_packing(torch.device(device), shared)
 
     def _oversize(self, pack, n):
         """On the CPU (cascade_ok models) the branch pass runs in parts of whole top-level subtrees over one root
@@ -3176,7 +3381,10 @@ class MPSBackend(GraphBackend):
 
     @torch.no_grad()
     def run_shared(self, groups, policy=None):
-        if not self.shared:
+        # Gemma 4 (basal-omni): the engine's own forward, as --mode eager runs it: its masks per layer type keep the
+        # sliding window (one trie mask through the transformers forward reaches every layer as it is), and each
+        # group's shared prefix is computed once
+        if not self.shared or self.g4 is not None:
             return EagerBackend.run_shared(self, groups)
         units = self._units(groups)
         probs = [None] * len(units)
@@ -3289,7 +3497,7 @@ def vllm_adapter_refused(name, what):
             "it with --mode fast or eager, or serve a checkpoint written by basal-fuse-adapter with --mode vllm")
 
 
-class VLLMBackend:
+class VLLMBackend(Capable):
     """vLLM backend: bf16 checkpoints and the ModelOpt FP8 / NVFP4 ports, with the engine settings of a --vllm-preset
     (VLLM_PRESETS, vllm_args). One generated token restricted to the option letters; with
     logprobs_mode="processed_logprobs" the log-probabilities are computed after that restriction, so the softmax over
@@ -3300,6 +3508,7 @@ class VLLMBackend:
     so it is raised to the model's prompt format limit: 255 for format 2). vLLM 0.31 accepts at most 128
     logprob_token_ids; a question with more options takes the top-k of the restricted distribution instead, which on
     CUDA (processed log-probabilities) are exactly the allowed codes."""
+    KIND = "vllm"
 
     LOGPROB_TOKEN_IDS = 128  # longest logprob_token_ids list vLLM accepts
     OVERLAP_CALLS = 4        # --vllm-overlap on: engine calls the server runs at once
@@ -3337,7 +3546,8 @@ class VLLMBackend:
                      enable_prefix_caching=True, logprobs_mode="processed_logprobs", max_logprobs=max(16, max_options)),
               **kw}
         if overlap:  # several calls in flight, batched by vLLM's scheduler (_VLLMOverlap)
-            self.llm, self.lock, self.inflight = _VLLMOverlap(**kw), nullcontext(), self.OVERLAP_CALLS
+            self.llm, self.lock = _VLLMOverlap(**kw), nullcontext()
+            self._caps = KIND_CAPS["vllm"]._replace(inflight=self.OVERLAP_CALLS)
         else:
             from vllm import LLM
             self.llm = LLM(**kw)
@@ -3399,17 +3609,15 @@ class VLLMBackend:
 
     def run_shared(self, groups, policy=None):
         flat = self.run([p for g in groups for p in g[0]], [x for g in groups for x in g[1]])
-        out, j = [], 0
-        for g in groups:
-            out.append(flat[j: j + len(g[0])]); j += len(g[0])
-        return out
+        return _split(flat, groups)
 
 
-class SGLangBackend:
+class SGLangBackend(Capable):
     """SGLang offline engine (1.5). One generated token; the engine returns the log-probabilities of the option letters
     at the answer position (`token_ids_logprob`), and the softmax over them equals the readout of the other backends
     (a softmax over a subset of log-softmax values is the softmax over the same logits). RadixAttention shares the
     state between the option orders of one question and between the questions of one request."""
+    KIND = "sglang"
 
     def __init__(self, model_dir, dtype="bfloat16", mem=0.6, max_len=4096, adapter=None):
         import sglang
@@ -3439,10 +3647,7 @@ class SGLangBackend:
 
     def run_shared(self, groups, policy=None):
         flat = self.run([p for g in groups for p in g[0]], [x for g in groups for x in g[1]])
-        out, j = [], 0
-        for g in groups:
-            out.append(flat[j: j + len(g[0])]); j += len(g[0])
-        return out
+        return _split(flat, groups)
 
 
 def _split(flat, groups):
@@ -3514,7 +3719,7 @@ class _PackedRow:
         return keys, values
 
 
-class MLXBackend:
+class MLXBackend(Capable):
     """Apple Silicon (MLX / mlx-lm): the MLX exports (the -MLX-8bit / -MLX-fp4 repositories) or a bf16 Hugging Face
     directory. Same prompts, tokens and letter readout as the PyTorch backends. The shared prefix of a group (both
     option orders of a question; with SOAM every question and order of a request, i.e. the state) is computed once into
@@ -3546,6 +3751,7 @@ class MLXBackend:
     continues them (as the CUDA graph engine carries the state into each branch); a right-padded row reads its last real
     token, which the padding after it cannot reach. No packed rows and no --mlx-forward basal for it (mlx-lm's forward). Other recurrent models (Mamba,
     Qwen3-Next and hybrids) are refused: their states are not carried here."""
+    KIND = "mlx"
 
     MAX_ROWS = 16      # suffix rows per forward
     TOKEN_BUDGET = 8192  # rows x padded length per forward without a shared prefix
@@ -3593,6 +3799,10 @@ class MLXBackend:
         self.prefill = PREFILL
         self.max_rows = max_rows or self.MAX_ROWS
         self.pool.submit(self._load, Path(model_dir), quant, packed, forward, compute, adapter).result()
+        if self.state_cache is not None and not self._cache_rope_ok():
+            raise SystemExit("--state-cache-gb / --prefix-cache on --mode mlx need a RoPE that does not depend on the "
+                             "sequence length in every layer (default, linear, llama3, yarn, longrope, Gemma 4's "
+                             "proportional; not dynamic NTK): cached keys are continued in forwards of other lengths")
 
     def _load(self, md, quant=None, packed=False, forward="mlx-lm", compute="auto", adapter=None):
         """quant: None, or "q8": MLX affine 8-bit weights (group size 64) of the decoder blocks' linear layers, made at
@@ -3600,6 +3810,9 @@ class MLXBackend:
         forward: "mlx-lm" or "basal" (basal/mlx_forward.py where the architecture allows). adapter: a LoRA adapter
         merged into the loaded weights (bf16, or dequantised and re-quantised for an export), before q8."""
         from .gdn_graph import is_gdn
+        why = modelopt_refused(md, "mlx")  # (mlx-lm's loader: no ModelOpt scales)
+        if why:
+            raise ValueError(f"{md}: {why}")
         what = recurrent_layers(md)
         if what and not is_gdn(md):  # before mlx is imported or any weights are read
             raise ValueError(f"{md}: {what}: --mode mlx carries the recurrent states of Qwen3.5 (Gated DeltaNet) "
@@ -3711,6 +3924,23 @@ class MLXBackend:
         from mlx_lm.models.rope_utils import Llama3RoPE
         return type(rope) in (nn.RoPE, Llama3RoPE)
 
+    def _cache_rope_ok(self):
+        """Whether cached keys can be continued: every layer's RoPE rotates a position the same way at any length of the
+        forward, i.e. its frequencies are fixed when it is built: mlx-lm's RoPE (default, linear), Llama3RoPE, YarnRoPE,
+        SuScaledRoPE (longrope) and Gemma 4's ProportionalRoPE (tests/test_mlx_state_cache.py rotates each split and
+        whole). A dynamic NTK base grows with the length of the call, so a state's keys from its own forward would not
+        match the longer one; a RoPE of any other kind is refused as well."""
+        import mlx.nn as nn
+        from mlx_lm.models import rope_utils as ru
+        names = ("Llama3RoPE", "YarnRoPE", "SuScaledRoPE", "ProportionalRoPE")  # a kind a later mlx-lm renames is refused
+        fixed = (nn.RoPE, *(c for c in (getattr(ru, n, None) for n in names) if c is not None))
+        for layer in self.lm.model.layers:
+            rope = getattr(getattr(layer, "self_attn", None), "rope", None)
+            rope = getattr(rope, "rope", rope)  # under --mlx-packed's PositionRoPE
+            if rope is None or type(rope) not in fixed:
+                return False
+        return True
+
     def _position_rope(self):
         """Llama decoders without sliding windows and with a static RoPE (_static_rope): wraps each layer's RoPE so that an offset of shape [B, L] (one
         position per token, _PackedRow) rotates every token at its own position, each token as its own row of the same
@@ -3756,12 +3986,11 @@ class MLXBackend:
         """fp32 rows of the output head for the code ids in key (cached), as GraphBackend._rows: the code logits are
         computed in fp32 from the hidden state (bf16 logits of magnitude 16-32 step by 0.125, which clumps the
         probabilities). None for a quantised head (its logits come from the head itself)."""
-        rows = self.__dict__.setdefault("_wrows", {})
-        if key not in rows:
+        def make():
             m = self.lm
             head = m.model.embed_tokens if m.args.tie_word_embeddings else m.lm_head
-            rows[key] = None if hasattr(head, "scales") else head.weight[self.mx.array(key)].astype(self.mx.float32)
-        return rows[key]
+            return None if hasattr(head, "scales") else head.weight[self.mx.array(key)].astype(self.mx.float32)
+        return code_rows(self.__dict__.setdefault("_wrows", {}), key, make)
 
     def _letters(self, h, lids):
         """Hidden states [n, d] at the readout positions -> softmax over each readout's codes (float32)."""
@@ -3955,16 +4184,22 @@ class MLXBackend:
         alive, so the cache would hold more memory than its budget counts. ref: the rows of the request's uncached
         forward (_uncut). A cached entry is continued only when its rows have the bits this request's uncached forward
         gives them (the same _kernels for the row count it was computed for); otherwise the root is computed afresh
-        (and still replaces the entry it extends)."""
+        (and still replaces the entry it extends). The same holds for an entry of exactly this root: one computed at
+        other row counts (another request about the same state: a single question, then other questions) is not
+        returned; the root's first entry keeps the plain key (StateCache.has, the server's cut), an entry at other
+        bits is keyed by the root and its kernels."""
         mx, cache = self.mx, self.state_cache
+        refs = self.__dict__.setdefault("_refs", {})  # entry key -> the uncached row count its rows were computed for
+        bits = self._kernels(ref)
+
+        def same_bits(old):
+            return self._kernels(refs.get(old)) == bits
         key = cache.key(root)
+        if bits and cache.has(key) and not same_bits(key):
+            key = cache.key(list(root) + [-1, *bits])
         kv = cache.get(key)
         if kv is not None:
             return kv
-        refs = self.__dict__.setdefault("_refs", {})  # entry key -> the uncached row count its rows were computed for
-
-        def same_bits(old):
-            return self._kernels(refs.get(old)) == self._kernels(ref)
         initial, replaces = None, None
         found = cache.longest(root, use=same_bits)
         if found is not None:
@@ -4139,7 +4374,7 @@ class GGUFBackend(GraphBackend):
     per llama_decode, from its first token (N_SEQ = 1: every group is split into single prompts), so a request's
     state is computed once per question and option order."""
 
-    streams, inflight = False, 1  # its own run_shared: no early readouts, one call at a time
+    KIND = "gguf"  # its own run_shared: no early readouts, one call at a time (KIND_CAPS)
 
     N_CTX = 16384  # KV cells per chunk: room for a single long prompt
     context, context_reason = N_CTX, f"the in-process llama.cpp context ({N_CTX} cells)"
@@ -4156,7 +4391,7 @@ class GGUFBackend(GraphBackend):
         self.C = C
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.prefill = PREFILL
-        self.shared = True
+        self._init_packing(torch.device("cpu"))  # (llama.cpp runs the forwards; the packing is on the host)
         C.llama_backend_init()
         mp = C.llama_model_default_params()
         mp.n_gpu_layers = n_gpu_layers
@@ -4285,7 +4520,7 @@ class GGUFBackend(GraphBackend):
         return self._assemble(groups, units, probs)
 
 
-class _HTTPLetters:
+class _HTTPLetters(Capable):
     """Shared part of the HTTP backends (Ollama, llama.cpp server): one request per prompt (one generated token with
     the top log-probabilities at the answer position), sent sequentially so that the engine's prompt cache reuses the
     state between the option orders and the questions of a request; `parallel` > 1 sends that many at once (for an
@@ -4340,6 +4575,7 @@ class OllamaBackend(_HTTPLetters):
     prompt (`raw: true`: no Ollama template) to /api/generate with one generated token and `logprobs` /
     `top_logprobs`; Ollama tokenizes it with the GGUF vocabulary. Letters missing from the top list get -1e9 (their
     log-probability is below the TOP-th token, i.e. practically zero next to the letters that are listed)."""
+    KIND = "ollama"
 
     takes_text = True  # Ollama accepts text only; the server skips its own tokenization
     max_codes = 20  # Ollama refuses top_logprobs > 20, so a question can have at most 20 options
@@ -4398,6 +4634,7 @@ class LlamaCppBackend(_HTTPLetters):
     token ids (exactly the server's tokens) and `n_probs`; the log-probabilities are those of the raw logits
     (`post_sampling_probs` off). The prompt cache (`cache_prompt`) shares the state between requests of one slot.
     llama.cpp has no cap on `n_probs` below the vocabulary, so a question with k options asks for max(20, k + 10)."""
+    KIND = "llamacpp"
 
     def __init__(self, model_dir, url="http://127.0.0.1:8080", parallel=1, timeout=120.0):
         super().__init__(model_dir, url, parallel, timeout)
@@ -4436,6 +4673,55 @@ def modelopt_fp8(model_dir):
     p = Path(model_dir) / "config.json"
     q = (json.loads(p.read_text(encoding="utf-8")).get("quantization_config") or {}) if p.exists() else {}
     return q.get("quant_method") == "modelopt" and q.get("quant_algo") == "FP8"
+
+
+def modelopt_algo(model_dir):
+    """The algorithm of a ModelOpt checkpoint ("FP8" for the -FP8 repositories, "NVFP4" for -NVFP4), from config.json's
+    "quantization_config" as modelopt_fp8 reads it (quant_method "modelopt"); None for any other model, or when
+    config.json cannot be read (the model load then reports it)."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    q = (cfg.get("quantization_config") or {}) if isinstance(cfg, dict) else {}
+    return str(q.get("quant_algo") or "unknown") if q.get("quant_method") == "modelopt" else None
+
+
+# the engines that read a ModelOpt checkpoint's quantised layers, with the algorithms they read (None: every one): the
+# CUDA graph engine its FP8 layers (load_modelopt_fp8; not for Qwen3.5, whose engine loads with transformers), vLLM
+# and SGLang theirs; gguf, ollama and llamacpp serve a GGUF file and read only the folder's tokenizer and calibration.
+# The other engines (eager, mps, mlx, strix, tpu) load the weights with transformers or their own readers, which have no
+# ModelOpt loader: transformers 5.17 warns "Unknown quantization type, got modelopt ... we will skip the quantization"
+# and takes the FP8 weights without their scales, so every answer is wrong (basal-omni-1.0-mini-FP8 in --mode eager,
+# RTX PRO 6000, 15 Nov: a sign bf16 read as "stop" at 0.36 became "zakaz" at 0.98). They refuse it before any weights
+# load
+MODELOPT_READERS = {"graph": ("FP8",), "exit": ("FP8",), "vllm": None, "sglang": None, "gguf": None, "ollama": None,
+                    "llamacpp": None}
+
+
+def modelopt_message(algo, kind, mode=None, gdn=False, default=False):
+    """Why the engine `kind` (--mode `mode`) refuses a ModelOpt checkpoint of `algo`; default: the mode basal-serve
+    picks without --mode (default_mode)."""
+    fast = algo == "FP8" and not gdn
+    serve = ("--mode fast (the CUDA graph engine reads its FP8 layers) or --mode vllm" if fast else "--mode vllm")
+    what = (f"without --mode this machine serves it with --mode {mode or kind}, which cannot read a ModelOpt {algo} "
+            "checkpoint" if default else f"--mode {mode or kind} cannot read a ModelOpt {algo} checkpoint")
+    return (f"{what} (config.json \"quantization_config\"{', a Qwen3.5 model' if gdn else ''}): it would load the "
+            f"{algo} weights without their scales, and every answer would be wrong. Serve it with {serve} on a CUDA "
+            f"GPU, or serve its bf16 model{'' if default else ' with this mode'}")
+
+
+def modelopt_refused(model_dir, kind, mode=None, gdn=False):
+    """Why the engine `kind` (--mode `mode`; gdn: a Qwen3.5 model) cannot serve the model at model_dir as a ModelOpt
+    checkpoint (MODELOPT_READERS), from its config.json before any weights load; None for any other model, or an
+    engine that reads it."""
+    algo = modelopt_algo(model_dir)
+    if algo is None:
+        return None
+    reads = MODELOPT_READERS.get(kind, ())
+    if reads is None or (algo in reads and not gdn):
+        return None
+    return modelopt_message(algo, kind, mode, gdn)
 
 
 def _fp8_cast_ops(x, scale):

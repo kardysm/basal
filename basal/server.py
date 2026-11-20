@@ -28,6 +28,7 @@ branch over the state; the state is computed once per request. `act`, `multi` an
 """
 import argparse
 import asyncio
+import contextvars
 import functools
 import gc
 import hashlib
@@ -41,23 +42,29 @@ import threading
 import traceback
 import time
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import torch
 
 from . import adapter as adapter_module
+from .signals import exit_on_sigterm
+from .disconnect import CLIENT_GONE, until_disconnect  # (torch-free: basal-router uses it too)
 from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend,
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
-                     VLLM_PRESETS, VLLMBackend, fp8_refused, gemma_fast_kernels, recurrent_layers, recurrent_refused,
-                     resolve, set_fp8_fast_accum)
+                     VLLM_PRESETS, VLLMBackend, fp8_refused, gemma_fast_kernels, graph_options, modelopt_algo,
+                     modelopt_message, modelopt_refused, recurrent_layers,
+                     recurrent_refused, resolve, set_fp8_fast_accum)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
-from .facts import inject as inject_facts
+from .textio import read_text
+from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
 from . import rank, tasks
-from .prompt import (FORMATS, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, lang_of, letter_ids, max_options,
-                     media_messages, model_format, model_layout, model_option_isolation, model_two_way, once_ids,
-                     option_tokens, reads_request, render, tokens_once)
+from .request import MAX_BODY_BYTES, check_json, limit_body, named_options, request_json, text_of
+from .prompt import (FORMATS, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, lang_of, letter_ids,
+                     max_options, media_messages, model_format, model_layout, model_option_isolation, model_two_way,
+                     once_ids, option_tokens, reads_request, render, tokens_once)
 from .sets import label_set_id
 from .sets import select as select_set
 from .sets import validate as validate_set
@@ -67,7 +74,7 @@ from .tools import answer as tool_answer
 from .tools import parse as parse_tools
 from .tools import set_answer as tool_set_answer
 
-RELEASE_DATE = "2026-11-04"  # the engine's release date (GET /v1/models), not the served model's
+RELEASE_DATE = "2026-11-15"  # the engine's release date (GET /v1/models), not the served model's
 
 MODES = {
     # mode: (backend, quantisation, compile)
@@ -102,10 +109,8 @@ def nvfp4_args(a, md=None, quant=None):
         path = Path(md) / NVFP4_AMAX
     if not path:
         return {}
-    import json
-    with open(path) as f:
-        amax = json.load(f)
-    return dict(nvfp4_amax=amax.get("amax", amax), nvfp4_scope=getattr(a, "nvfp4_scope", "all"))
+    from .gemma4_graph import load_nvfp4_amax
+    return dict(nvfp4_amax=load_nvfp4_amax(str(path)), nvfp4_scope=getattr(a, "nvfp4_scope", "all"))
 
 
 def nvfp4_calibration_refused(md, kind, quant, a):
@@ -131,8 +136,24 @@ def default_mode(model=None, revision=None):
     workstation GPUs), eager on other GPUs until they pass theirs (2.2.0 had no working default for it there: fast
     stopped at "'Gemma4Model' object has no attribute 'layers'"). A model with recurrent-state layers gets eager on CUDA
     and Apple Silicon (mps refuses it; mlx serves Qwen3.5 only when asked, --mode mlx), except a Qwen3.5 model (Gated
-    DeltaNet), which gets fast on the GPU class where the graph engine's port passed its gate (gdn_graph.default_fast:
-    Hopper with fla)."""
+    DeltaNet), which gets fast on the capabilities allowed by gdn_graph.default_fast with importable fla:
+    sm90 (checked on H100) and sm120 (checked on RTX 5060 Ti).
+
+    A ModelOpt checkpoint (the -FP8 / -NVFP4 repositories) is never given an engine that cannot read it
+    (engine.MODELOPT_READERS): where the pick above is eager, mps, mlx or tpu, SystemExit names the modes that serve it
+    (basal-omni-1.0-mini-FP8 on a GPU where basal-omni's fast configuration has not passed its gate was served by eager
+    with its FP8 weights unscaled, every answer wrong). Where it is fast, the CUDA graph engine reads its FP8 layers
+    (and refuses what it cannot read at start-up)."""
+    mode = _default_mode(model, revision)
+    if model is not None and MODES[mode][0] not in ("graph", "exit"):
+        algo = _modelopt(model, revision)
+        if algo:
+            raise SystemExit(f"{model}: {modelopt_message(algo, MODES[mode][0], mode, default=True)}")
+    return mode
+
+
+def _default_mode(model=None, revision=None):
+    """default_mode's pick from the hardware and the model's architecture."""
     if torch.cuda.is_available():
         if model is not None and _recurrent(model, revision):
             return "fast" if _gdn(model, revision) and gdn_default_fast() else "eager"
@@ -181,6 +202,16 @@ def _recurrent(model, revision=None):
         return None
 
 
+def _modelopt(model, revision=None):
+    """The algorithm of a ModelOpt checkpoint (engine.modelopt_algo: "FP8", "NVFP4"), from its config.json; None for
+    any other model or when that cannot be read (the model load reports it)."""
+    try:
+        return modelopt_algo(resolve(model, revision, metadata_only=True))
+    except Exception as e:
+        _config_unreadable("_modelopt", model, e)
+        return None
+
+
 def _gdn(model, revision=None):
     """A Qwen3.5 model of Gated DeltaNet and attention layers (gdn_graph.is_gdn: the recurrent models the CUDA graph
     engine serves), from its config.json; False when that cannot be read."""
@@ -202,27 +233,7 @@ def validate_quant(mode, quant):
                      "(q8 only for mlx; fp8, nvfp4 and int8 only for the CUDA graph modes)")
 
 
-def _text(x):
-    """Strings as they are; structured values (objects, lists, numbers) as compact JSON."""
-    return x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
-
-
-def named_options(crit, option_keys="show"):
-    """{key: description} -> option texts shown to the model.
-
-    option_keys="show" (default): every described option is shown as "key: description", because only the caller knows
-    whether a key is meaningful (a service code "B", a decision name "approve"); the server never guesses. A key without
-    a description is shown by itself.
-    option_keys="hide": the caller states that the keys are placeholders and the descriptions alone define the options
-    (the format of the training data and of our PL/EN evaluation clients); descriptions that are not unique within the
-    question still get their key, otherwise the options could not be told apart."""
-    if option_keys not in ("show", "hide"):
-        raise RequestError(f'option_keys must be "show" or "hide", got {option_keys!r}')
-    texts = [str(k) if v is None else _text(v) for k, v in crit.items()]
-    dup = {t for t in texts if texts.count(t) > 1}
-    shown = [t if v is None or (option_keys == "hide" and t not in dup) else f"{k}: {t}"
-             for (k, v), t in zip(crit.items(), texts)]
-    return list(crit), shown
+_text = text_of  # (basal/request.py: the helpers basal-serve and basal-router share)
 
 
 MULTI_Q = {"pl": "{q}\nCzy dotyczy: „{label}”?", "en": "{q}\nDoes this apply: \"{label}\"?"}
@@ -234,8 +245,68 @@ def yes_no(lang, crit=None):
                                 _text(crit.get("false") or ("Nie" if lang == "pl" else "No"))])
 
 
-def check_body(body):
-    """The shape of a decision request (its questions are read by to_items) -> RequestError (HTTP 422)."""
+def listed_options(name, crit):
+    """A list of option keys -> {key: None}. A key that is a non-finite number (NaN, or 1e999 read as inf) is refused:
+    it became a key of the answer's probabilities, which are then no JSON (HTTP 500 after the engine's run)."""
+    if any(isinstance(k, float) and not math.isfinite(k) for k in crit):
+        raise RequestError(f"question {name!r}: an option key must be a string or a finite number")
+    return {k: None for k in crit}
+
+
+MAX_BRANCHES = 4096  # --max-branches: questions of a request, a multi question or a tool set one per label
+MAX_REQUESTS = 1024  # --max-requests: requests in flight at once (a request beyond them: 503 with Retry-After)
+MAX_PROMPT_MB = 512  # --max-prompt-mb: the text of a request's prompts (each holds the state), counted before rendering
+PREP_INLINE = 2**16  # a request whose prompts hold more text is rendered and tokenized off the event loop (prep_pool)
+
+
+class Overloaded(RuntimeError):
+    """More requests in flight than --max-requests: HTTP 503 with Retry-After, before any work (a retry may succeed)."""
+    code = "OVERLOADED"
+
+
+ERROR_CODES = ("INVALID_REQUEST", "OVERLOADED", "TIMEOUT", "OUT_OF_MEMORY", "INTERNAL_ERROR")
+
+
+class Slot:
+    """A request's place under --max-requests, from the read of its body (taken there, before the body is read: one
+    beyond the cap is refused with Overloaded) to its serve, which takes it over with no second check: a request
+    admitted to read keeps its place. Given back (release) when the request ends before serve (an invalid
+    /v1/decisions body, a client that left while sending). Without it a request that started reading in the await
+    between the read and the serve took the place, and the one whose body was read got 503 after its upload."""
+
+    def __init__(self, srv):
+        srv.overloaded()
+        srv.reading += 1
+        self.srv, self.held = srv, True
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self.srv.reading -= 1
+
+
+ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of the HTTP request being served (its
+#                                                                     serve task copies the route's context)
+
+
+class TimedOut(RuntimeError):
+    """No answer within --request-timeout: HTTP 504; the request's work still queued is dropped."""
+    code = "TIMEOUT"
+
+
+def branch_count(q):
+    """What a question of a request costs before it is read: one branch per label of a multi question or a tool set
+    ("multi": true), one for any other question (tasks and rank have limits of their own)."""
+    if q.get("type", "choice") == "multi" and isinstance(q.get("criteria"), (dict, list)):
+        return max(1, len(q["criteria"]))
+    if q.get("type") == "tool" and q.get("multi") and isinstance(q.get("tools"), list):
+        return max(1, len(q["tools"]))
+    return 1
+
+
+def check_body(body, max_branches=MAX_BRANCHES):
+    """The shape of a decision request (its questions are read by to_items) -> RequestError (HTTP 422); its branches
+    (branch_count) at most max_branches, before anything is rendered."""
     if not isinstance(body, dict):
         raise RequestError("the request body must be a JSON object")
     for k in ("state", "questions"):
@@ -245,29 +316,45 @@ def check_body(body):
         raise RequestError('"questions" must be an object of {name: question object}')
     if not body["questions"]:  # (an empty object reached the engine and failed there with a 500)
         raise RequestError('"questions" must name at least one question')
+    check_branches(body["questions"], max_branches)
+
+
+def check_branches(questions, max_branches=MAX_BRANCHES, tasks_of=None):
+    """At most max_branches branches (branch_count) in a request's questions; tasks_of: the task questions they were
+    expanded from (each claim, unit or field a question of its own), named in the message."""
+    n = sum(branch_count(q) for q in questions.values())
+    if n > max_branches:
+        how = " (its task questions expanded)" if tasks_of else ""
+        raise RequestError(f"{n} branches{how} (a question counts 1, a multi question or a tool set one per label): "
+                           f"more than this server's --max-branches {max_branches}")
+
+
+QUESTION_TYPES = ("choice", "noul", "score", "act", "multi", "tool")  # the types a question can have
 
 
 @reads_request
-def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None):
+def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None):
     """Questions of a request -> readout items (options as a list) + keys to assemble the answer. Every item has
     `branches` = [(question text, options)]: one for the decision types, one per label for `multi`. max_opts: the
     model's prompt format limit (10 for format 1, 255 for format 2). force_lang: the request's "lang" ("pl" / "en")
-    for every question's template, yes/no words and branch text, instead of the language detected from its text."""
+    for every question's template, yes/no words and branch text, instead of the language detected from its text.
+    langs: {question name: language} of an earlier pass (the questions rebuilt over a truncated state keep the
+    language of the whole state)."""
     state = _text(state)
     out = []
     state_pl = not force_lang and lang_of(state) == "pl"  # once per request, not once per question
     for name, q in questions.items():
         t = q.get("type", "choice")
-        if t not in ("choice", "noul", "score", "act", "multi", "tool"):
+        if t not in QUESTION_TYPES:
             raise RequestError(f"question {name!r}: unknown type {t!r}")
         instr = _text(q.get("instructions", ""))
-        lang = force_lang or ("pl" if state_pl else lang_of(instr))
+        lang = force_lang or (langs or {}).get(name) or ("pl" if state_pl else lang_of(instr))
         extra = {}
         lim = limits(name, q, t)
         if t == "multi":  # one yes/no branch per label
             crit = q.get("criteria") or {}
             if isinstance(crit, list):
-                crit = {k: None for k in crit}
+                crit = listed_options(name, crit)
             if not crit:
                 raise RequestError(f"question {name!r}: multi needs criteria")
             keys = list(crit)
@@ -311,9 +398,13 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None):
                 base = "noul"
             else:
                 base = q.get("base", "choice")
+                if base not in ("choice", "noul"):
+                    raise RequestError(f"question {name!r}: base must be \"choice\" or \"noul\", got {base!r}")
                 if isinstance(crit, list):
-                    crit = {k: None for k in crit}
+                    crit = listed_options(name, crit)
                 keys, opts = named_options(crit, q.get("option_keys", "show"))
+            if not 2 <= len(opts) <= max_opts:  # (before act_spec: its cost matrix is outcomes x outcomes)
+                raise RequestError(f"question {name!r}: {len(opts)} options (supported: 2..{max_opts})")
             extra = dict(base=base, act=act_spec(name, q, keys))
         elif t == "noul":  # yes/no; optional criteria {"true": ..., "false": ...}; answer = P(true)
             keys, opts = yes_no(lang, q.get("criteria"))
@@ -326,7 +417,7 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None):
         else:  # choice: {key: description} or [keys]
             crit = q.get("criteria") or {}
             if isinstance(crit, list):
-                crit = {k: None for k in crit}
+                crit = listed_options(name, crit)
             keys, opts = named_options(crit, q.get("option_keys", "show"))
         if not 2 <= len(opts) <= max_opts:
             what = " (tools and extra options)" if t == "tool" else ""
@@ -336,8 +427,25 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None):
     return out
 
 
+def _cost(name, v):
+    """A cost of an act question: a finite number (the legacy coercion of numeric text stays)."""
+    try:
+        c = float(v)
+    except (TypeError, ValueError, OverflowError):  # (OverflowError: an integer beyond the largest float)
+        c = math.inf if isinstance(v, int) else None
+        if c is None:
+            raise RequestError(f"question {name!r}: a cost must be a number, got {v!r}") from None
+    if not math.isfinite(c):
+        raise RequestError(f"question {name!r}: a cost must be a finite number, got {v!r}")
+    return c
+
+
 def act_spec(name, q, outcomes):
-    """Cost matrix C[action][outcome] from the full form or the short form {"wrong": W, "defer": D}."""
+    """The costs of an act question -> {costs: C[action][outcome] of the full form (None for the short form), short:
+    (W, D or None) of the short form {"wrong": W, "defer": D} (None for the full form), outcomes, defer, max_error}.
+    The short form is kept as its two numbers: its matrix (W off the diagonal, a defer row of D) is outcomes x
+    outcomes, built for every act question of a request at admission (255 outcomes: 1.6 MiB each), and
+    expected_costs reads the same costs from the two numbers."""
     max_error = q.get("max_error")
     if max_error is not None:
         try:
@@ -348,17 +456,58 @@ def act_spec(name, q, outcomes):
     if not isinstance(costs, dict) or not costs:
         raise RequestError(f"question {name!r}: act needs costs")
     if set(costs) <= {"wrong", "defer"} and not isinstance(costs.get("wrong"), dict):
-        w = float(costs["wrong"])
-        C = {y: {z: 0.0 if z == y else w for z in outcomes} for y in outcomes}
+        w, d = _cost(name, costs["wrong"]), None
         if "defer" in costs:
-            C["defer"] = {z: float(costs["defer"]) for z in outcomes}
-        return dict(costs=C, defer="defer" if "defer" in costs else None, max_error=max_error)
+            if "defer" in outcomes:
+                raise RequestError(f"question {name!r}: an outcome named 'defer' clashes with the defer action of costs")
+            d = _cost(name, costs["defer"])
+        defer = "defer" if "defer" in costs else None
+        if q.get("defer_action") is not None and q["defer_action"] != defer:  # the short form has one defer action: "defer"
+            raise RequestError(f"question {name!r}: defer_action {q['defer_action']!r} must be 'defer' and costs must give "
+                               f"'defer' (the short form {{\"wrong\": W, \"defer\": D}} has no other action)")
+        return _needs_defer(name, dict(costs=None, short=(w, d), outcomes=list(outcomes), defer=defer,
+                                       max_error=max_error))
     for a, row in costs.items():
         if not isinstance(row, dict) or set(row) != set(outcomes):
             raise RequestError(f"question {name!r}: costs[{a!r}] must give a cost for every outcome {outcomes}")
-    C = {a: {z: float(v) for z, v in row.items()} for a, row in costs.items()}
+    C = {a: {z: _cost(name, v) for z, v in row.items()} for a, row in costs.items()}
     defer = q.get("defer_action") or next((a for a in ("defer", "human") if a in C), None)
-    return dict(costs=C, defer=defer, max_error=max_error)
+    if defer not in C and q.get("defer_action") is not None:
+        raise RequestError(f"question {name!r}: defer_action {defer!r} is not among the actions {list(C)}")
+    return _needs_defer(name, dict(costs=C, short=None, outcomes=list(outcomes), defer=defer, max_error=max_error))
+
+
+def expected_costs(spec, probs):
+    """{action: expected cost} of an act question (act_spec) under the outcome probabilities `probs`, in the order of
+    its actions (the outcomes, then "defer", for the short form; the order given for the full form). The short form
+    sums each action's row as its matrix held it, term for term in the outcomes' order (0.0 on the diagonal, W
+    elsewhere; D on the defer row), so the sums are the same floats as from the matrix."""
+    if spec.get("short") is None:
+        return {a: sum(probs[z] * c for z, c in row.items()) for a, row in spec["costs"].items()}
+    (w, d), outcomes = spec["short"], spec["outcomes"]
+    exp = {y: sum(probs[z] * (0.0 if z == y else w) for z in outcomes) for y in outcomes}
+    if d is not None:
+        exp["defer"] = sum(probs[z] * d for z in outcomes)
+    return exp
+
+
+def cost_rows(spec):
+    """The cost matrix C[action][outcome] of an act question, as the full form gives it (tests, tools)."""
+    if spec.get("short") is None:
+        return spec["costs"]
+    (w, d), outcomes = spec["short"], spec["outcomes"]
+    rows = {y: {z: 0.0 if z == y else w for z in outcomes} for y in outcomes}
+    if d is not None:
+        rows["defer"] = {z: d for z in outcomes}
+    return rows
+
+
+def _needs_defer(name, spec):
+    """max_error refuses automatic actions, so it needs a defer action: checked before the run, not only when a
+    decision is refused (the same request answered 200 or 422 by the model's confidence)."""
+    if spec["max_error"] is not None and spec["defer"] is None:
+        raise RequestError(f"question {name!r}: max_error needs a defer action (\"defer\"/\"human\" or defer_action)")
+    return spec
 
 
 NO_CERTIFICATE = "no certified threshold for this type at this max_error"
@@ -525,7 +674,7 @@ def act_answer(q, probs, conf, cal):
     """Minimum expected cost action; with max_error, automatic actions below the certified threshold of the question's
     type are refused, and all of them when the type has no certified threshold for that target (`deferred`)."""
     spec = q["act"]
-    exp = {a: sum(probs[z] * c for z, c in row.items()) for a, row in spec["costs"].items()}
+    exp = expected_costs(spec, probs)
     action = min(exp, key=exp.get)
     ans = {"type": "act", "action": action, "expected_costs": {a: round(v, 6) for a, v in exp.items()},
            "answer": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
@@ -586,12 +735,98 @@ def temperature(cal, q_type, k):
     return float((cal.get("temperature_per_prim") or {}).get(q_type, 1.0))
 
 
+def _sections(cal, path):
+    """The parts of a calibration file basal-serve reads must be objects (a list or a number failed at start-up or at
+    a request with a traceback) -> SystemExit naming the part."""
+    if not isinstance(cal, dict):
+        raise SystemExit(f"{path}: a calibration file is a JSON object, got {type(cal).__name__}")
+    for key in ("temperature_per_prim", "temperature_per_bucket", "thresholds", "conformal", "multi", "task_thresholds"):
+        if cal.get(key) is not None and not isinstance(cal[key], dict):
+            raise SystemExit(f"{path}: {key} must be an object, got {type(cal[key]).__name__}")
+    for t, bs in (cal.get("temperature_per_bucket") or {}).items():
+        if not isinstance(bs, dict):
+            raise SystemExit(f"{path}: temperature_per_bucket[{t!r}] must be an object of {{\"lo-hi\": T}}")
+
+
+def _share(path, where, v, key=False):
+    """A threshold-like value of a calibration file (a confidence, a p_min, a fallback threshold) -> its number:
+    None (no certificate) as it is, a number or numeric text (read as a number, as a temperature is) within 0..1;
+    else SystemExit naming it (a string was compared with a float at a request, HTTP 500). key: a max_error or
+    coverage key ("0.05"), which must read as a number."""
+    if v is None and not key:
+        return None
+    try:
+        x = float(v) if not isinstance(v, bool) else math.nan
+    except (TypeError, ValueError):
+        x = math.nan
+    if not math.isfinite(x) or not 0 <= x <= 1:
+        what = "a max_error or coverage level" if key else "a threshold"
+        raise SystemExit(f"{path}: {where} is {v!r}, {what} is a number from 0 to 1")
+    return x
+
+
+def _entries(path, where, section):
+    """{key: object} of a part of a calibration file (None: nothing), each entry an object (or None) -> SystemExit
+    naming a part or an entry that is not."""
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        raise SystemExit(f"{path}: {where} must be an object, got {type(section).__name__}")
+    for k, e in section.items():
+        if e is not None and not isinstance(e, dict):
+            raise SystemExit(f"{path}: {where}[{k!r}] must be an object, got {type(e).__name__}")
+        yield k, e or {}
+
+
+def check_thresholds(cal, path):
+    """The thresholds, conformal levels, fitted fallback thresholds and task thresholds of a calibration file, as
+    basal-serve reads them at a request (certified, plain_limits, stored_fallback, tasks): objects where it reads
+    objects, and each value None, a number or numeric text within 0..1, read as a number (in place). A hand-edited
+    or corrupt file is refused at start-up with the key named, not answered 500 at a request or GET /v1/models; the
+    files basal-calibrate writes, and every published one, pass unchanged."""
+    for target, e in _entries(path, "thresholds", cal.get("thresholds")):
+        _share(path, f"thresholds key {target!r}", target, key=True)
+        if "confidence" in e:
+            e["confidence"] = _share(path, f"thresholds[{target!r}].confidence", e["confidence"])
+        for t, pe in _entries(path, f"thresholds[{target!r}].per_type", e.get("per_type")):
+            if "confidence" in pe:
+                pe["confidence"] = _share(path, f"thresholds[{target!r}].per_type[{t!r}].confidence", pe["confidence"])
+    for level, e in _entries(path, "conformal.levels", (cal.get("conformal") or {}).get("levels")):
+        _share(path, f"conformal.levels key {level!r}", level, key=True)
+        for t, pe in _entries(path, f"conformal.levels[{level!r}].per_type", e.get("per_type")):
+            if "p_min" in pe:
+                pe["p_min"] = _share(path, f"conformal.levels[{level!r}].per_type[{t!r}].p_min", pe["p_min"])
+    for sid, e in _entries(path, "multi", cal.get("multi")):
+        if e.get("fallback_threshold") is not None:
+            _share(path, f"multi[{sid!r}].fallback_threshold", e["fallback_threshold"])
+    for task, e in _entries(path, "task_thresholds", cal.get("task_thresholds")):
+        for target, thr in e.items():
+            _share(path, f"task_thresholds[{task!r}] key {target!r}", target, key=True)
+            _share(path, f"task_thresholds[{task!r}][{target!r}]", thr)
+
+
 def check_calibration(cal, fmt, path):
-    """Malformed buckets or a file fitted for another prompt format are refused at start-up, not on a request."""
+    """Malformed buckets or a file fitted for another prompt format are refused at start-up, not on a request. A
+    temperature is refused only when temperature() would break on it (float() of it fails, or it is NaN, infinite,
+    0 or below); "1.2" as a string is read as before, and a key that is not a question type is never looked up. The
+    parts it reads are objects, and its thresholds are checked as it reads them (check_thresholds)."""
+    _sections(cal, path)
+    check_thresholds(cal, path)
     for t, bs in (cal.get("temperature_per_bucket") or {}).items():
         for b in bs:
             if not re.fullmatch(r"\d+-\d+", b) or int(b.split("-")[0]) > int(b.split("-")[1]):
                 raise SystemExit(f"{path}: temperature_per_bucket[{t!r}] has a bad bucket {b!r} (\"lo-hi\", e.g. \"2-10\")")
+    temps = [(f"temperature_per_prim[{t!r}]", T) for t, T in (cal.get("temperature_per_prim") or {}).items()
+             if t in QUESTION_TYPES]
+    temps += [(f"temperature_per_bucket[{t!r}][{b!r}]", T) for t, bs in (cal.get("temperature_per_bucket") or {}).items()
+              if t in QUESTION_TYPES for b, T in bs.items()]
+    for where, T in temps:  # temper() divides by T: 0 or NaN gives NaN probabilities (HTTP 500), T < 0 inverts the ranking
+        try:
+            x = float(T)
+        except (TypeError, ValueError):
+            x = float("nan")
+        if not math.isfinite(x) or x <= 0:
+            raise SystemExit(f"{path}: {where} is {T!r}, a temperature is a finite number above 0")
     if cal.get("prompt", fmt) != fmt:
         raise SystemExit(f"{path} was fitted for prompt format {cal['prompt']}, the model uses format {fmt}")
 
@@ -646,6 +881,24 @@ def lanes_refused(a, kind):
     return None
 
 
+def long_lane_auto_off(kind, a, two_way=None, gdn=False):
+    """--long-lane auto (the default, 2.8): why this server has no long lane, or None (it has one). It has one where
+    --long-lane on is served and answers may depend on load: the CUDA graph engine, not a two-way model, --lanes or
+    --deterministic, and a Qwen3.5 model only with --long-lane-gdn on. A long request takes it only while another
+    request is in flight (lane_of), so a request alone on the server is answered by the main lane, as with off."""
+    if kind != "graph":
+        return "not the CUDA graph engine"
+    if two_way:
+        return "a two-way model"
+    if getattr(a, "lanes", 1) > 1:
+        return "--lanes"
+    if getattr(a, "deterministic", False):
+        return "--deterministic: answers independent of load"
+    if gdn and getattr(a, "long_lane_gdn", "off") != "on":
+        return "a Qwen3.5 model without --long-lane-gdn on"
+    return None
+
+
 def _answer(fut, res):
     if not fut.done():
         fut.set_result(res)
@@ -659,11 +912,14 @@ def out_of_memory(e):
 
 def http_status(e):
     """The status code of a failed request: 422 for an invalid request (RequestError: the client must change it),
-    503 when the GPU ran out of memory (a retry may succeed: the server frees the request's memory), 500 for any other
-    server error."""
+    503 when the GPU ran out of memory (a retry may succeed: the server frees the request's memory) or more requests
+    are in flight than --max-requests (Overloaded), 504 past --request-timeout (TimedOut), 500 for any other server
+    error."""
     if isinstance(e, RequestError):
         return 422
-    return 503 if out_of_memory(e) else 500
+    if isinstance(e, TimedOut):
+        return 504
+    return 503 if isinstance(e, Overloaded) or out_of_memory(e) else 500
 
 
 def _fail(futs, e):
@@ -841,12 +1097,14 @@ def order_average_arg(value):
 
 def models_payload(name, mode, policies, temperatures=None, prompt_format=None, orders=None, media=(),
                    calibration_warning=None, vllm_preset=None, layout=None, two_way=None, option_isolation=False,
-                   certified=None, context=None, adapter=None, buckets=None):
+                   certified=None, context=None, adapter=None, buckets=None, revision=None, model_files=None):
     """GET /v1/models in the official ModelMetadataList shape, plus the serving mode, early-exit levels, the
     temperatures in use ({} = uncalibrated probabilities, what basal-calibrate needs from a running server), the
     model's prompt format, the option orders served, why the --calibration file may not belong to the model, the
     --vllm-preset (--mode vllm), the two-way limits of a model trained with two-way reading, whether its options
-    are read in isolated blocks and the --adapter identity (name@hash)."""
+    are read in isolated blocks and the --adapter identity (name@hash). revision and model_files (2.8): the Hugging
+    Face commit served and its model_files digest, null when the model is no cache snapshot (or the digest cannot be
+    read); always present, so basal-calibrate --url tells a server that does not know them from an older one."""
     entry = {"name": name, "release_date": RELEASE_DATE,
              "description": "basal typed-decision model (choice / noul / score / act / multi / tool), Polish and "
                             "English",
@@ -874,6 +1132,7 @@ def models_payload(name, mode, policies, temperatures=None, prompt_format=None, 
         entry["context"] = context
     if adapter:  # the LoRA adapter merged at load (basal-calibrate --url records it)
         entry["adapter"] = adapter
+    entry["revision"], entry["model_files"] = revision, model_files  # (basal-calibrate --url records them)
     return {"models": [entry]}
 
 
@@ -998,27 +1257,221 @@ def model_identity(name, md):
     return str(name), None
 
 
-def calibration_mismatch(cal, name, md, adapter=None):
-    """Why a file written by basal-calibrate for another model, or for another revision of this one, or with another
-    --adapter (or none), does not belong to the served model; None when it does or the file does not say (files that
-    ship with a model)."""
+# the engines that serve weights the model directory does not hold (a --gguf file, an Ollama or llama.cpp server): only
+# the model's tokenizer, template and calibration are downloaded for them
+WEIGHTS_ELSEWHERE = ("gguf", "ollama", "llamacpp")
+# the files of a model repository that do not make its answers: the card (with its images, checksums and git
+# attributes), the shipped calibration (a --calibration file is applied instead) and the prepared start-up kernels
+# (prepared/, fetched per GPU)
+NOT_MODEL_FILES = ("*.md", "SHA256SUMS*", ".gitattributes", "LICENSE*", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.svg",
+                   "*.webp", "CALIBRATION*.json", "prepared/*")
+WEIGHTS = (".safetensors", ".bin", ".gguf", ".pt", ".pth", ".npz")  # a snapshot without one holds the metadata only
+
+
+def model_files(md):
+    """{path: (size, blob)} of the files of a Hugging Face cache snapshot that make its answers (all but
+    NOT_MODEL_FILES), from the snapshot's links into the cache's blobs/ without reading a file: a blob is named by its
+    content (the LFS sha256, else the git blob id), so two snapshots that link the same blobs hold the same files. None
+    when md is not a snapshot, holds no weights (a download of the metadata only) or holds a file that is not such a
+    link (a cache without symlinks, an edited snapshot), which would have to be read."""
+    p = Path(md) if md is not None else None
+    if p is None or p.parent.name != "snapshots" or not p.parent.parent.name.startswith("models--") or not p.is_dir():
+        return None
+    blobs, out = (p.parent.parent / "blobs").resolve(), {}
+    for f in p.rglob("*"):
+        rel = f.relative_to(p).as_posix()
+        if f.is_dir() or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
+            continue
+        # the link itself names the blob (a blob may link on, to a store elsewhere)
+        blob = Path(os.path.normpath(f.parent / os.readlink(f))) if f.is_symlink() else None
+        if blob is None or blob.parent.resolve() != blobs or not f.is_file():
+            return None
+        out[rel] = (f.stat().st_size, blob.name)
+    return out if any(r.endswith(WEIGHTS) for r in out) else None
+
+
+def files_digest(files):
+    """16 hex digits of the sha256 of a model_files list, sorted: basal-calibrate's fitted_on.model_files."""
+    return hashlib.sha256("".join(f"{k}\t{s}\t{b}\n" for k, (s, b) in sorted(files.items())).encode()).hexdigest()[:16]
+
+
+SAMPLE = 2**20  # model_content: bytes read at the start, the middle and the end of a file larger than 3 of them
+
+
+def model_content(md):
+    """{path: (size, sha256 of its content sampled)} of the files of a model folder that make its answers (all but
+    NOT_MODEL_FILES and hidden paths such as a download's .cache/), read through links, for any folder (a Hugging Face
+    snapshot too): a file up to 3 MiB whole, a larger one by its first, middle and last MiB, so a few MiB are read
+    per file, never the weights whole. Two copies of the same files give the same; two checkpoints differ in their
+    weights' bytes throughout. None when md is no folder or holds no weights."""
+    p = Path(md) if md is not None else None
+    if p is None or not p.is_dir():
+        return None
+    out = {}
+    for f in sorted(p.rglob("*")):
+        rel = f.relative_to(p).as_posix()
+        hidden = any(part.startswith(".") for part in rel.split("/"))
+        if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
+            continue
+        size, h = f.stat().st_size, hashlib.sha256()
+        with open(f, "rb") as fh:
+            if size <= 3 * SAMPLE:
+                h.update(fh.read())
+            else:
+                for at in (0, size // 2 - SAMPLE // 2, size - SAMPLE):
+                    fh.seek(at)
+                    h.update(fh.read(SAMPLE))
+        out[rel] = (size, h.hexdigest())
+    return out if any(r.endswith(WEIGHTS) for r in out) else None
+
+
+def model_content_id(md, kind=None):
+    """fitted_on.model_content of a model folder (16 hex digits over model_content), None when it has none or the
+    engine serves weights the folder does not hold (WEIGHTS_ELSEWHERE)."""
+    files = model_content(md) if kind not in WEIGHTS_ELSEWHERE else None
+    return None if files is None else files_digest(files)
+
+
+def model_files_id(md, kind=None):
+    """fitted_on.model_files of a served model (files_digest), None when model_files has none or the engine serves
+    weights the model directory does not hold (WEIGHTS_ELSEWHERE)."""
+    files = model_files(md) if kind not in WEIGHTS_ELSEWHERE else None
+    return None if files is None else files_digest(files)
+
+
+def revision_mismatch(fitted, md, model, rev, kind=None, files=None):
+    """Why a file fitted on another revision of the served model does not hold for the served revision rev; None when
+    the two hold the same model files (model_files), as after a commit that changes only the card. basal-calibrate
+    records them as fitted_on.model_files. For a file without them (basal-calibrate 2.6.0 and older) the cache's
+    snapshot of the fitted revision is compared when it holds the same files as the served one; otherwise, as before,
+    the file does not hold, and the reason says how to keep it. The Hub is not asked: the decision rests on the file and
+    the cache alone, not on the network. files: the served model_files digest, when md is no snapshot to read (the
+    head of a --save-rows file)."""
+    fr = str(fitted["revision"])
+    said = f"it was fitted on revision {fr[:12]} of {model}"
+    hint = f"serve --revision {fr}, or refit with basal-calibrate"
+    if kind in WEIGHTS_ELSEWHERE:
+        return f"{said}, the served revision is {rev[:12]} ({hint})"
+    served, same = model_files(md), None
+    digest = files_digest(served) if served is not None else files
+    if digest is not None and fitted.get("model_files"):
+        same = fitted["model_files"] == digest
+    elif served is not None and re.fullmatch(r"[0-9a-f]{40,64}", fr):
+        old = model_files(Path(md).parent / fr)
+        same = None if old is None or old.keys() != served.keys() else old == served
+    if same is None:
+        return (f"{said}, the served revision is {rev[:12]}, and the cache cannot tell whether they hold the same "
+                f"model files ({hint}" + ("" if fitted.get("model_files") else ", which records them") + ")")
+    return None if same else \
+        f"{said}, the served revision {rev[:12]} has other model files (weights, tokenizer or configuration)"
+
+
+def calibration_mismatch(cal, name, md, adapter=None, kind=None):
+    """Why a file written by basal-calibrate for another model, or for a revision of this one with other model files
+    (revision_mismatch; kind: the served engine), or with another --adapter (or none), does not belong to the served
+    model; None when it does or the file does not say (files that ship with a model)."""
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return None
     model, rev = model_identity(name, md)
-    key = lambda s: Path(str(s)).name.lower()  # a repo id, a local copy or a served name
-    if key(fitted["model"]) != key(model):
+    return identity_mismatch(cal, model, rev, adapter.identity if adapter else None, md, kind)
+
+
+def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=None, content=None):
+    """calibration_mismatch on an identity already resolved: model (repo id or path), its revision (None: unknown),
+    the adapter's identity (None: no adapter) and, for another revision (revision_mismatch), the served snapshot md and
+    engine kind, or the served model_files digest `files` when there is no snapshot to read (a --save-rows file).
+    A side without a revision (a local folder): the files decide when the file records them (fitted_on.model_content,
+    against `content` or model_content_id(md)), whatever the folders are called, so two copies of the same weights
+    match and another checkpoint in a folder of the same name does not; a file without them is matched by the name."""
+    fitted = cal.get("fitted_on")
+    if not isinstance(fitted, dict) or not fitted.get("model"):
+        return None
+    # both Hugging Face snapshots (a revision on each side): the whole repo id, so OrgA/x is not OrgB/x; otherwise the
+    # model files' content when the file records it, else the last part of the path, so a local copy matches its repo
+    # id
+    full = bool(fitted.get("revision") and rev)
+    served = None
+    if not full and fitted.get("model_content"):
+        served = content if content is not None else model_content_id(md, kind) if md is not None else None
+    key = lambda s: (str(s) if full else Path(str(s)).name).lower()
+    if served is not None:
+        if fitted["model_content"] != served:
+            return (f"it was fitted on {fitted['model']}, and the served model {model} holds other model files "
+                    "(weights, tokenizer or configuration)")
+    elif key(fitted["model"]) != key(model):
         return f"it was fitted on {fitted['model']}, the served model is {model}"
     if fitted.get("revision") and rev and fitted["revision"] != rev:
-        return f"it was fitted on revision {fitted['revision'][:12]} of {model}, the served revision is {rev[:12]}"
-    fa, sa = fitted.get("adapter"), adapter.identity if adapter else None
-    if fa != sa:
-        return f"it was fitted with adapter {fa or 'none'}, the served adapter is {sa or 'none'}"
+        why = revision_mismatch(fitted, md, model, rev, kind, files)
+        if why:
+            return why
+    fa = fitted.get("adapter")
+    if fa != adapter:
+        return f"it was fitted with adapter {fa or 'none'}, the served adapter is {adapter or 'none'}"
     return None
 
 
-# the parts of a file fitted on other option orders or another layout that do not hold for the served ones
+def matched_by_name(cal):
+    """A note when a file of your own (--calibration) was fitted on a local folder and records none of its files (a
+    basal-calibrate before 2.8), so it is matched to the served model by the folder's last name only (another
+    checkpoint in a folder of that name would match too); None otherwise."""
+    fitted = cal.get("fitted_on")
+    if not isinstance(fitted, dict) or not fitted.get("model") or fitted.get("revision") or fitted.get("model_content"):
+        return None
+    return (f"it was fitted on the folder {fitted['model']} and records none of its model files, so it is matched by "
+            "the folder's name alone: refit it with basal-calibrate to tie it to these weights")
+
+
+def foreign_calibration(cal, name, md, kind=None):
+    """Why a calibration file shipped in the model's own folder was fitted on another model, None when it was not or
+    the file does not say: one basal-calibrate wrote for another model or for a revision with other model files
+    (calibration_mismatch; kind: the served engine), or one basal-interpolate copied from its source checkpoints
+    (basal.json "interpolation") that no basal-calibrate run on this model has replaced (its fitted_on names no
+    model)."""
+    why = calibration_mismatch(cal, name, md, kind=kind)
+    if why:
+        return why
+    p = Path(md) / "basal.json"
+    try:
+        interp = json.loads(p.read_text(encoding="utf-8")).get("interpolation") if p.exists() else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    fitted = cal.get("fitted_on")
+    if isinstance(interp, dict) and not (isinstance(fitted, dict) and fitted.get("model")):
+        return (f"basal-interpolate copied it from a source checkpoint of this merge (old {interp.get('old')}, new "
+                f"{interp.get('new')}, alpha {interp.get('alpha')}): it was fitted on that checkpoint's answers")
+    return None
+
+
+# the parts of a file fitted on other option orders, another layout or another model that do not hold for the served
+# ones
 UNVALIDATED_OUT = ("thresholds", "multi", "task_thresholds", "conformal")
+
+
+def unvalidated_reason(data, name, orders, layout="canonical"):
+    """Why the thresholds of calibration `data` (file `name`) do not hold for the served option orders and layout, None
+    when they do (or the file does not say): the rule of load_calibration, shared with basal-calibrate --from-rows."""
+    if not data:
+        return None
+    if calibration_layout(data) != (layout or "canonical"):  # another layout's thresholds do not hold here (2.4.1)
+        return f"{name} was fitted on the {calibration_layout(data)} layout, served with --layout {layout or 'canonical'}"
+    fitted = calibration_orders(data)
+    if fitted is not None and orders is not None and fitted != orders:
+        return f"{name} was fitted on {fitted} option order(s), served with {orders}"
+    return None
+
+
+def validate_baseline(data, name, orders, layout="canonical", identity=None):
+    """Why the thresholds of calibration `data` (file `name`) do not hold for the decisions at hand, None when they do:
+    other option orders or another layout (unvalidated_reason), and, with `identity` = (model, revision, adapter
+    identity[, md, kind, model files]), a file fitted on another model, on a revision with other model files or with
+    another adapter (identity_mismatch). basal-serve's rule (load_calibration and Server for an own file), shared with
+    basal-calibrate for the file it compares with."""
+    why = unvalidated_reason(data, name, orders, layout)
+    if why is None and identity is not None and identity[0] and data:
+        mismatch = identity_mismatch(data, *identity)
+        why = f"{name}: {mismatch}" if mismatch else None
+    return why
 
 
 def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layout="canonical", adapter=None):
@@ -1033,20 +1486,17 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     its fitted_on.adapter."""
     layout = layout or "canonical"
     cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None)
-    data = {} if off or not cal.exists() else json.loads(cal.read_text(encoding="utf-8"))
+    data = {} if off or not cal.exists() else json.loads(read_text(cal))
     if data and adapter and not path and cal.parent != adapter.path:
         why = f"{cal.name} belongs to the base model, served with --adapter {adapter.name}"
         return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
-    if data and calibration_layout(data) != layout:  # another layout's thresholds do not hold here (2.4.1)
-        why = f"{cal.name} was fitted on the {calibration_layout(data)} layout, served with --layout {layout}"
-        return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
     fitted = calibration_orders(data)
     alt = cal.with_name(f"{cal.stem}.o{orders}{cal.suffix}")
-    if fitted is not None and fitted != orders and not path and alt.exists():
+    if calibration_layout(data) == layout and fitted is not None and fitted != orders and not path and alt.exists():
         return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter)
-    if fitted is None or fitted == orders:
+    why = validate_baseline(data, cal.name, orders, layout)
+    if why is None:
         return data, cal, None
-    why = f"{cal.name} was fitted on {fitted} option order(s), served with {orders}"
     return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
 
 
@@ -1095,6 +1545,102 @@ def temper(p, T):
     return torch.softmax(torch.log(p.clamp_min(1e-12)) / T, -1) if T != 1.0 else p
 
 
+def serve_options(a):
+    """Every check of basal-serve's options (parser) that needs no model, in one function that reads only `a` (and
+    whether the --calibration file exists): SystemExit with the reason, as at start-up, before anything is read or
+    downloaded; testable without weights or a GPU. Resolves --lean / --tree into `a`. -> (engine kind, quantisation,
+    compiled) of --mode. Server.__init__ runs it first; the checks that read the model (its config, basal.json,
+    calibration) or the adapter follow there."""
+    validate_quant(a.mode, a.quant)
+    kind, quant, comp = MODES[a.mode]
+    if getattr(a, "compile_scope", "model") == "layer" and (kind != "graph" or not comp):
+        raise SystemExit(f"--compile-scope layer: the CUDA graph engine's compiled modes (--mode fast), not "
+                         f"--mode {a.mode}")
+    if kind == "gguf" and not a.gguf:
+        raise SystemExit("--mode gguf needs --gguf <file.gguf> (--model gives tokenizer and calibration)")
+    if a.calibration and not a.no_calibration and not Path(a.calibration).exists():
+        raise SystemExit(f"--calibration {a.calibration}: no such file")  # a typo must not serve uncalibrated
+    why = lanes_refused(a, kind)  # before any model is read
+    if why:
+        raise SystemExit(why)
+    if getattr(a, "state_cache_bits", 16) != 16 and (kind != "graph" or not (
+            getattr(a, "state_cache_gb", 0) or getattr(a, "prefix_cache", "off") == "on")):
+        raise SystemExit("--state-cache-bits 8 needs --state-cache-gb or --prefix-cache on in the CUDA graph "
+                         "engine (fast, fast-nocompile, fp8, int8, nvfp4)")
+    if getattr(a, "state_cache_lock", "off") == "on" and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
+        raise SystemExit("--state-cache-lock on needs --state-cache-gb in the CUDA graph engine (fast, "
+                         "fast-nocompile, fp8, int8, nvfp4)")
+    if getattr(a, "state_cache_gb", 0) and (a.deterministic or kind not in ("graph", "exit", "mlx")):
+        raise SystemExit("--state-cache-gb needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4) or "
+                         "--mode mlx and is not combined with --deterministic (a cached state changes the shapes of "
+                         "the forwards)")
+    if getattr(a, "layout", None) not in (None, "canonical"):
+        refuse_layout_caches(a.layout, a)
+    if getattr(a, "prefix_cache", "off") == "on" and (a.deterministic or kind not in ("graph", "mlx")):
+        raise SystemExit("--prefix-cache needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4) or --mode "
+                         "mlx and is not combined with --deterministic")
+    a.lean, a.tree = lean_tree(getattr(a, "lean", "off"), getattr(a, "tree", "dense"), kind, comp, a.quant or quant)
+    refuse_lean_flex(a.lean, a.tree)
+    if getattr(a, "batches", "default") not in ("default", "auto") and kind not in ("graph", "exit"):
+        raise SystemExit("--batches needs the CUDA graph engine (fast, fast-nocompile, fast-exit, fp8, nvfp4)")
+    if getattr(a, "fp8_scaling", "auto") == "block" and (a.quant or quant) != "fp8":
+        raise SystemExit("--fp8-scaling block needs --mode fp8")
+    if getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS) < 0:
+        raise SystemExit("--fp8-bf16-layers: give 0 or more layers")
+    if getattr(a, "quant_load", "gpu") != "gpu" and (kind != "graph" or (a.quant or quant) not in ("fp8", "nvfp4",
+                                                                                                    "int8")):
+        raise SystemExit("--quant-load cpu needs --mode fp8, int8 or nvfp4 (the CUDA graph engine)")
+    if getattr(a, "long_lane_gdn", "off") == "on" and (getattr(a, "long_lane", "off") == "off" or kind != "graph"):
+        raise SystemExit("--long-lane-gdn on needs the long lane: the CUDA graph engine with --long-lane auto (the "
+                         "default) or on")
+    if getattr(a, "graph_memory_gb", None) is not None:
+        if kind != "graph":
+            raise SystemExit("--graph-memory-gb needs the CUDA graph engine (fast, fast-nocompile, fp8, int8, "
+                             "nvfp4)")
+        if not a.graph_memory_gb > 0:
+            raise SystemExit(f"--graph-memory-gb {a.graph_memory_gb:g}: give a size in GiB above 0")
+    if getattr(a, "vllm_preset", "default") != "default" and kind != "vllm":
+        raise SystemExit("--vllm-preset needs --mode vllm (the CUDA graph engine has --deterministic)")
+    if getattr(a, "global_attn", "flex") != "flex" and kind != "graph":
+        raise SystemExit("--global-attn needs the CUDA graph engine (--mode fast, fast-nocompile, fp8, nvfp4)")
+    attn = getattr(a, "attn", "auto")
+    if attn not in ("auto", "fa2") and kind not in ("graph", "exit"):
+        raise SystemExit(f"--attn {attn} needs the CUDA graph engine (--mode fast, fast-nocompile, fast-exit, fp8, "
+                         "nvfp4)")
+    if getattr(a, "mlx_packed", False) and kind != "mlx":
+        raise SystemExit("--mlx-packed needs --mode mlx (or mlx-q8)")
+    if getattr(a, "mlx_forward", "mlx-lm") != "mlx-lm" and kind != "mlx":
+        raise SystemExit("--mlx-forward needs --mode mlx (or mlx-q8)")
+    if getattr(a, "mlx_compute", "auto") != "auto" and kind != "mlx":
+        raise SystemExit("--mlx-compute needs --mode mlx")
+    if kind == "mps" and a.device == "cuda":
+        raise SystemExit("--mode mps runs on Apple Silicon or the CPU (--device mps / cpu); on CUDA: --mode fast")
+    if getattr(a, "media", "off") == "on" and kind not in ("eager", "vllm"):
+        raise SystemExit("--media on needs --mode eager or vllm (the media paths of basal-omni)")
+    if getattr(a, "ple_offload", "off") == "on" and kind != "eager":
+        raise SystemExit("--ple-offload on needs --mode eager")
+    if getattr(a, "eager_attn", "math") != "math" and kind != "eager":
+        raise SystemExit("--eager-attn needs --mode eager (the CUDA graph engine takes --attn)")
+    return kind, quant, comp
+
+
+def refuse_graph_options(a, quant, comp, attn, md):
+    """engine.graph_options for the options GraphBackend will get (as Server.__init__ passes them), on model directory
+    md (its metadata is enough) -> SystemExit with the reason instead of the engine's ValueError after the download."""
+    scope = getattr(a, "compile_scope", "model")
+    quant = a.quant or quant
+    try:
+        graph_options(md, a.dtype, quant, "layer" if comp and scope == "layer" else comp, attn,
+                      lean_arg(getattr(a, "lean", "off")), getattr(a, "tree", "dense"), getattr(a, "state_cache_gb", 0),
+                      getattr(a, "prefix_cache", "off") == "on", getattr(a, "batches", "default"),
+                      getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"),
+                      getattr(a, "gemma_attn", "auto"), getattr(a, "fp8_scaling", "auto"),
+                      getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS), nvfp4_args(a, md, quant).get("nvfp4_amax"),
+                      getattr(a, "quant_load", "gpu"))
+    except ValueError as e:
+        raise SystemExit(f"{a.model}: {e}") from None
+
+
 class Server:
     LONG_BATCH, LONG_BATCH_TOKENS = 4, 32768  # --long-lane: long requests (and their tokens) per long-lane engine call
     SCHED_CALL_TOKENS = 8192  # --scheduler: prompt tokens of long requests per main-lane engine call (at least one)
@@ -1102,69 +1648,25 @@ class Server:
     # GET /health: client requests in flight (serve) and the calls of ask whose queue entries all wait for an engine
     # call (waiting: future of a queue entry -> [True while its call waits])
     in_flight = queued = 0
+    long_queued = long_running = 0  # --long-lane: the requests of `queued` / `running` whose work is the long lane's
+    clients = 0  # client requests in flight (serve; not the sub-requests of rank): --long-lane auto's other traffic
+    long_auto = long_failed = False  # --long-lane auto is on; its engine call failed (long requests in the main lane)
     waiting = None
+    queue_seconds = engine_seconds = 0.0  # time requests waited for the engine; time in engine calls (GET /metrics)
+    engine_calls_done = 0
+    calls_running = None  # {call: perf_counter at its start} of the engine calls running now (liveness)
 
     def __init__(self, a):
-        validate_quant(a.mode, a.quant)
-        kind, quant, comp = MODES[a.mode]
-        if getattr(a, "compile_scope", "model") == "layer" and (kind != "graph" or not comp):
-            raise SystemExit(f"--compile-scope layer: the CUDA graph engine's compiled modes (--mode fast), not "
-                             f"--mode {a.mode}")
+        kind, quant, comp = serve_options(a)  # (every option check that needs no model, before anything is read)
         # --adapter: read (and refused when it is not a plain LoRA) before any weights are downloaded
         self.adapter = adapter_module.read(a.adapter) if getattr(a, "adapter", None) else None
         if self.adapter and adapter_refused_kind(kind, a.quant or quant):
             raise SystemExit(adapter_refused(self.adapter.name, f"--mode {a.mode}",
                                              adapter_refused_kind(kind, a.quant or quant)))
-        if kind == "gguf" and not a.gguf:
-            raise SystemExit("--mode gguf needs --gguf <file.gguf> (--model gives tokenizer and calibration)")
-        if a.calibration and not a.no_calibration and not Path(a.calibration).exists():
-            raise SystemExit(f"--calibration {a.calibration}: no such file")  # a typo must not serve uncalibrated
-        why = lanes_refused(a, kind)  # before any model is read
-        if why:
-            raise SystemExit(why)
         if a.deterministic:
             deterministic_setup(kind)
         elif getattr(a, "fp8_accum", "fast") == "full":  # FP8 checkpoints: the same GEMM arithmetic as --deterministic
             set_fp8_fast_accum(False)
-        if getattr(a, "state_cache_bits", 16) != 16 and (kind != "graph" or not (
-                getattr(a, "state_cache_gb", 0) or getattr(a, "prefix_cache", "off") == "on")):
-            raise SystemExit("--state-cache-bits 8 needs --state-cache-gb or --prefix-cache on in the CUDA graph "
-                             "engine (fast, fast-nocompile, fp8, int8, nvfp4)")
-        if getattr(a, "state_cache_lock", "off") == "on" and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
-            raise SystemExit("--state-cache-lock on needs --state-cache-gb in the CUDA graph engine (fast, "
-                             "fast-nocompile, fp8, int8, nvfp4)")
-        if getattr(a, "state_cache_gb", 0) and (a.deterministic or kind not in ("graph", "exit", "mlx")):
-            raise SystemExit("--state-cache-gb needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4) or "
-                             "--mode mlx and is not combined with --deterministic (a cached state changes the shapes of "
-                             "the forwards)")
-        if getattr(a, "layout", None) not in (None, "canonical"):
-            refuse_layout_caches(a.layout, a)
-        if getattr(a, "prefix_cache", "off") == "on" and (a.deterministic or kind not in ("graph", "mlx")):
-            raise SystemExit("--prefix-cache needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4) or --mode "
-                             "mlx and is not combined with --deterministic")
-        a.lean, a.tree = lean_tree(getattr(a, "lean", "off"), getattr(a, "tree", "dense"), kind, comp, a.quant or quant)
-        refuse_lean_flex(a.lean, a.tree)
-        if getattr(a, "batches", "default") not in ("default", "auto") and kind not in ("graph", "exit"):
-            raise SystemExit("--batches needs the CUDA graph engine (fast, fast-nocompile, fast-exit, fp8, nvfp4)")
-        if getattr(a, "fp8_scaling", "auto") == "block" and (a.quant or quant) != "fp8":
-            raise SystemExit("--fp8-scaling block needs --mode fp8")
-        if getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS) < 0:
-            raise SystemExit("--fp8-bf16-layers: give 0 or more layers")
-        if getattr(a, "quant_load", "gpu") != "gpu" and (kind != "graph" or (a.quant or quant) not in ("fp8", "nvfp4",
-                                                                                                        "int8")):
-            raise SystemExit("--quant-load cpu needs --mode fp8, int8 or nvfp4 (the CUDA graph engine)")
-        if getattr(a, "long_lane_gdn", "off") == "on" and getattr(a, "long_lane", "off") != "on":
-            raise SystemExit("--long-lane-gdn on needs --long-lane on")
-        if getattr(a, "graph_memory_gb", None) is not None:
-            if kind != "graph":
-                raise SystemExit("--graph-memory-gb needs the CUDA graph engine (fast, fast-nocompile, fp8, int8, "
-                                 "nvfp4)")
-            if not a.graph_memory_gb > 0:
-                raise SystemExit(f"--graph-memory-gb {a.graph_memory_gb:g}: give a size in GiB above 0")
-        if getattr(a, "vllm_preset", "default") != "default" and kind != "vllm":
-            raise SystemExit("--vllm-preset needs --mode vllm (the CUDA graph engine has --deterministic)")
-        if getattr(a, "global_attn", "flex") != "flex" and kind != "graph":
-            raise SystemExit("--global-attn needs the CUDA graph engine (--mode fast, fast-nocompile, fp8, nvfp4)")
         if kind == "vllm" and VLLM_PRESETS.get(getattr(a, "vllm_preset", "default")):
             what = _recurrent(a.model, a.revision)  # before vLLM starts: its batch-invariant mode raises in the engine core
             if what:
@@ -1172,23 +1674,15 @@ class Server:
                                  f"{what} (a recurrent state, such as Qwen3.5's Gated DeltaNet); serve it with the default "
                                  "preset (answers can vary run to run on near-ties) or --mode eager (exact)")
         attn = getattr(a, "attn", "auto")
-        if attn not in ("auto", "fa2") and kind not in ("graph", "exit"):
-            raise SystemExit(f"--attn {attn} needs the CUDA graph engine (--mode fast, fast-nocompile, fast-exit, fp8, "
-                             "nvfp4)")
-        if getattr(a, "mlx_packed", False) and kind != "mlx":
-            raise SystemExit("--mlx-packed needs --mode mlx (or mlx-q8)")
-        if getattr(a, "mlx_forward", "mlx-lm") != "mlx-lm" and kind != "mlx":
-            raise SystemExit("--mlx-forward needs --mode mlx (or mlx-q8)")
-        if getattr(a, "mlx_compute", "auto") != "auto" and kind != "mlx":
-            raise SystemExit("--mlx-compute needs --mode mlx")
-        if kind == "mps" and a.device == "cuda":
-            raise SystemExit("--mode mps runs on Apple Silicon or the CPU (--device mps / cpu); on CUDA: --mode fast")
+        what = gdn = None
+        self.gdn_graph = False  # a Qwen3.5 (Gated DeltaNet) model in the CUDA graph engine
         if kind in ("graph", "exit"):  # before the weights are downloaded (mps: MPSBackend, when it shares prefixes)
             what = _recurrent(a.model, a.revision)
             gdn = bool(what) and _gdn(a.model, a.revision)
             if what and (kind == "exit" or not gdn):
                 raise SystemExit(recurrent_refused(a.model, what, gdn))
             if gdn:  # Qwen3.5 in the graph engine (basal 2.4): bf16, plain and branched rows
+                self.gdn_graph = kind == "graph"
                 why = gdn_refused(a.quant or quant, getattr(a, "state_cache_gb", 0),
                                   getattr(a, "prefix_cache", "off") == "on", getattr(a, "batches", "default"),
                                   lean_arg(getattr(a, "lean", "off")), getattr(a, "tree", "dense"),
@@ -1205,11 +1699,25 @@ class Server:
                     raise SystemExit(f"{a.model}: {why}")
         if kind in ("graph", "exit") and (a.quant or quant) == "fp8" and fp8_refused():
             raise SystemExit(fp8_refused())
+        if kind == "graph" and not (what and gdn):  # GraphBackend's own option checks (engine.graph_options), on the
+            # model's metadata (config, basal.json, quantisation configs): refused before its weights are downloaded
+            refuse_graph_options(a, quant, comp, attn, resolve(a.model, a.revision, metadata_only=True))
+        # a ModelOpt checkpoint in an engine that would load its quantised weights without their scales (eager, mps,
+        # mlx, strix, tpu; the graph engine for Qwen3.5 or another algorithm than FP8): refused before any weights load
+        why = modelopt_refused(resolve(a.model, a.revision, metadata_only=True), kind, a.mode, gdn=bool(what and gdn))
+        if why:
+            raise SystemExit(f"{a.model}: {why}")
         # GGUF modes: the engine serves the GGUF weights, so only tokenizer, template and calibration are downloaded
-        md = resolve(a.model, a.revision, metadata_only=kind in ("gguf", "ollama", "llamacpp"))
+        md = resolve(a.model, a.revision, metadata_only=kind in WEIGHTS_ELSEWHERE)
         self.fmt = model_format(md)  # prompt format of the model (basal.json "prompt"; 1 when absent)
         self.max_options = max_options(self.fmt)
         self.rank_max = getattr(a, "rank_max_candidates", rank.MAX_CANDIDATES)  # rank candidates per request
+        self.max_branches = getattr(a, "max_branches", MAX_BRANCHES)
+        self.max_requests = getattr(a, "max_requests", MAX_REQUESTS)
+        self.request_timeout = getattr(a, "request_timeout", None)
+        self.stall_s = getattr(a, "stall_s", None)
+        self.max_prompt = int(getattr(a, "max_prompt_mb", MAX_PROMPT_MB) * 2**20)
+        self.max_body = int(getattr(a, "max_body_mb", MAX_BODY_BYTES / 2**20) * 2**20)
         self.orders = served_orders(a, self.fmt)
         # the prompt layout (prompt.LAYOUTS; 2.4.1): --layout, else the model's basal.json "layout", else canonical
         self.layout = getattr(a, "layout", None) or model_layout(md)
@@ -1246,12 +1754,6 @@ class Server:
         why = nvfp4_calibration_refused(md, kind, quant, a)
         if why:
             raise SystemExit(why)
-        if getattr(a, "media", "off") == "on" and kind not in ("eager", "vllm"):
-            raise SystemExit("--media on needs --mode eager or vllm (the media paths of basal-omni)")
-        if getattr(a, "ple_offload", "off") == "on" and kind != "eager":
-            raise SystemExit("--ple-offload on needs --mode eager")
-        if getattr(a, "eager_attn", "math") != "math" and kind != "eager":
-            raise SystemExit("--eager-attn needs --mode eager (the CUDA graph engine takes --attn)")
         self.prepared = None  # --prepared: the compiled kernels of an earlier start on this GPU class (basal-prepare)
         if kind in ("graph", "exit") and comp and getattr(a, "prepared", "auto") != "off" and torch.cuda.is_available():
             from . import prepared
@@ -1333,6 +1835,8 @@ class Server:
         self.evidence = Evidence(md, model, self.tok, self.fmt) if isinstance(model, torch.nn.Module) \
             and not self.adapter else None
         self.md, self.kind = md, kind
+        # GET /v1/models: the commit and model files served (basal-calibrate --url records them in fitted_on)
+        self.revision, self.model_files = model_identity(a.model, md)[1], model_files_id(md, kind)
         self.context = context_limit(md, self.backend)
         self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
                                                                 a.no_calibration, getattr(a, "vllm_preset", None),
@@ -1342,20 +1846,37 @@ class Server:
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
-        self.cal_mismatch = calibration_mismatch(self.cal, a.model, md, self.adapter) if own and not a.no_calibration \
-            else None
+        self.cal_mismatch = calibration_mismatch(self.cal, a.model, md, self.adapter, kind) \
+            if own and not a.no_calibration else None
+        unvalidated = self.cal_unvalidated
         if self.cal_mismatch:
             if getattr(a, "strict_calibration", False):
                 raise SystemExit(f"{cal}: {self.cal_mismatch} (--strict-calibration)")
-            print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model "
+            # its thresholds were certified on that model: kept for the temperatures only, as a file of other orders
+            self.cal = {k: v for k, v in self.cal.items() if k not in UNVALIDATED_OUT}
+            self.cal_unvalidated = unvalidated or f"{cal.name}: {self.cal_mismatch}"
+            print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model, so "
+                  "they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
                   "(refit with basal-calibrate, or --strict-calibration to refuse such a file)", flush=True)
-        if self.cal_unvalidated:
+        elif own and not a.no_calibration and (note := matched_by_name(self.cal)):
+            print(f"basal: warning: {cal.name}: {note}", flush=True)
+        if unvalidated:
             base_file = self.adapter and not a.calibration and cal.parent != self.adapter.path
             print(f"basal: warning: {self.cal_unvalidated}; its answers are marked \"calibration\": \"unvalidated\" "
                   "and max_error defers (" + ("fit a file for the adapter with basal-calibrate --adapter and put it in "
                                               "the adapter directory)" if base_file else
                                               "fit a file for this serving with basal-calibrate, or serve with the "
                                               "file's orders and layout)"), flush=True)
+        # a file in the model's own folder fitted on another model (copied by basal-interpolate, or by hand): warned,
+        # served as it is (--strict-calibration refuses it)
+        self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind) \
+            if not own and not self.adapter and not a.no_calibration and self.cal else None
+        if self.cal_foreign:
+            if getattr(a, "strict_calibration", False):
+                raise SystemExit(f"{cal}: {self.cal_foreign} (--strict-calibration)")
+            print(f"basal: warning: {cal.name}: {self.cal_foreign}; its temperatures and certified thresholds may not "
+                  "hold for this model: fit its own file with basal-calibrate (--strict-calibration refuses such a "
+                  "file)", flush=True)
         self.temps = self.cal.get("temperature_per_prim", {})
         self.log = open(a.log_decisions, "a", buffering=1, encoding="utf-8") if a.log_decisions else None
         self.letters = {}
@@ -1372,10 +1893,14 @@ class Server:
                 and getattr(a, "long_lane", "off") != "on":
             self.backlog, self.sched_tokens, self.sched_rate = [], a.long_tokens, 1 / 30000
         self.long_tokens = None  # --long-lane: requests whose longest prompt has more tokens go to the long lane
-        if getattr(a, "long_lane", "off") == "on":
+        mode = getattr(a, "long_lane", "off")
+        if mode == "on":
             if kind != "graph":
                 raise SystemExit("--long-lane needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4)")
             self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
+        elif mode == "auto" and long_lane_auto_off(kind, a, self.two_way, self.gdn_graph) is None:
+            self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
+            self.long_auto = True
 
     def long_lane(self, tokens, slice_s, cuda=True, share=0.5):
         """Turn on the long lane: requests whose longest prompt has more than `tokens` tokens are answered by
@@ -1458,20 +1983,192 @@ class Server:
                            f"more than the {limit[0]} tokens of {limit[1]}; {hint}")
 
     async def serve(self, body):
-        """One client request (POST /v1/systemone, /v1/basal or an MCP tool call): the body's shape, then decide.
-        Counted as in flight from here to its answer or error (GET /health)."""
+        """One client request (POST /v1/systemone, /v1/basal, /v1/decisions or an MCP tool call): decide, which admits
+        it first. Counted as in flight from here to its answer or error (GET /health); beyond --max-requests in flight
+        it is refused at once (Overloaded), and past --request-timeout it ends (TimedOut: its queued work is dropped,
+        an engine call already running finishes). An HTTP request's place, taken before its body was read (Slot,
+        ADMITTED), is taken over here with no second check."""
+        slot = ADMITTED.get()
+        if slot is not None and slot.held and slot.srv is self:
+            slot.release()  # (and in flight at once: nothing runs in between)
+        else:
+            self.overloaded()
         self.in_flight += 1
+        self.clients += 1
         try:
-            check_body(body)
-            return await self.decide(body)
+            timeout = getattr(self, "request_timeout", None)
+            if timeout is None:
+                return await self.decide(body)
+            try:
+                return await asyncio.wait_for(self.decide(body), timeout)
+            except asyncio.TimeoutError:
+                raise TimedOut(f"no answer within this server's --request-timeout of {timeout:g} s") from None
         finally:
             self.in_flight -= 1
+            self.clients -= 1
+
+    reading = 0  # requests whose body the HTTP routes are reading (not yet in flight)
+
+    def overloaded(self, reading=0):
+        """--max-requests: Overloaded when the requests in flight and those whose body is being read (less `reading`,
+        the caller's own) are at the cap."""
+        cap = getattr(self, "max_requests", MAX_REQUESTS)
+        n = self.in_flight + self.reading - reading
+        if n >= cap:
+            raise Overloaded(f"this server has {n} requests in flight, the most it takes at once (--max-requests "
+                             f"{cap}); retry later")
+
+    def prep_pool(self):
+        """The thread that renders and tokenizes the prompts of long requests (and reads them against the context), so
+        the event loop answers /health and admits other requests meanwhile; one thread: they are prepared in the order
+        they come."""
+        if getattr(self, "_prep_pool", None) is None:
+            self._prep_pool = ThreadPoolExecutor(1, thread_name_prefix="basal-prep")
+        return self._prep_pool
+
+    async def in_prep(self, big, fn, *args):
+        """fn(*args): a request's preparation; big (prompts over PREP_INLINE of text) in the preparation thread, so a
+        long request does not hold the event loop for the seconds it takes, a short one at once (as before)."""
+        if not big:
+            return fn(*args)
+        return await asyncio.get_running_loop().run_in_executor(self.prep_pool(), functools.partial(fn, *args))
+
+    def check_prompts(self, qs):
+        """--max-prompt-mb: the text of a request's prompts, counted before any is rendered (each prompt holds the
+        state, its question and its options, once per option order of the first pass) -> RequestError above it; else
+        the count."""
+        limit = getattr(self, "max_prompt", MAX_PROMPT_MB * 2**20)
+        n = prompts = 0
+        for q in qs:
+            for question, options in q["branches"]:
+                k = orders_for(self.orders, len(options))
+                prompts += k
+                n += k * (len(q["state"]) + len(question) + sum(map(len, options)))
+        if n > limit:
+            raise RequestError(f"the request's {prompts} prompts would hold {n / 2**20:.0f} MiB of text (each holds the "
+                               f"state), more than this server's --max-prompt-mb {limit / 2**20:g}: shorten the state "
+                               "or ask fewer questions / labels per request")
+        return n
+
+    def admit(self, body):
+        """Every check of a request that needs no engine work, in one place before any of it (the facts, media
+        decoding, rendering, the queue), so an invalid request answers 422 before the engine runs, never after: the
+        body's shape and JSON (check_json), early_exit, facts, lang, media against this server, task questions
+        expanded within --max-branches, rank questions (rank.admit), every question read as to_items reads it (without
+        the state), ask_if / depends_on, the engine's option cap and evidence. Server.decide admits every request it
+        decides (rank's and tasks' own requests too). -> (the request with its task questions expanded, the task
+        plans or None)."""
+        max_branches = getattr(self, "max_branches", MAX_BRANCHES)
+        check_body(body, max_branches)
+        check_json(body)
+        pol = body.get("early_exit")
+        if pol is not None:
+            allowed = sorted(getattr(self.backend, "policies", {}))
+            if str(pol) not in allowed:
+                raise RequestError(f"early_exit={str(pol)!r} not available (server mode must be fast-exit); "
+                                   f"allowed: {allowed}")
+        if body.get("facts", "off") not in ("off", "auto"):
+            raise RequestError('facts must be "off" or "auto"')
+        lang = body.get("lang")  # the prompt language when the text alone does not show it (a state that is only media)
+        if lang is not None and lang not in ("pl", "en"):
+            raise RequestError('lang must be "pl" or "en"')
+        if body.get("images") is not None:  # the alias of vLLM's structured-diffusion example
+            if body.get("media") is not None:
+                raise RequestError("give media or images, not both")
+            images_as_media(body["images"])
+        if body.get("media") is not None or body.get("images") is not None:
+            self.media_refused(body, pol)
+        if any(rank.is_rank(q) for q in body["questions"].values()):
+            rank.admit(self, body)  # (its own requests are admitted as they are made)
+            return body, None
+        orig, plans = body, None
+        if any(tasks.is_task(q) for q in body["questions"].values()):  # classify / verify / compress / extract
+            body, plans = tasks.expand(body, self.max_options)  # (each claim, unit or field: a question of its own)
+            check_branches(body["questions"], max_branches, tasks_of=plans)
+        qs = to_items("", body["questions"], self.max_options, force_lang=lang or "en")  # (read, nothing rendered)
+        ask_gates(orig["questions"], qs)
+        cap = getattr(self.backend, "max_codes", None)  # an engine that reads fewer option codes (Ollama: 20)
+        for q in qs:
+            if cap is not None and len(q["options"]) > cap:
+                raise RequestError(f"question {q['name']!r}: {len(q['options'])} options, but "
+                                   f"{type(self.backend).__name__} reads at most {cap} "
+                                   f"({self.backend.max_codes_reason})")
+        ev_q = [q for q in qs if body["questions"][q["name"]].get("evidence")]
+        if ev_q:  # evidence spans: a head of this model, one per decision question
+            ev = getattr(self, "evidence", None)
+            if not (ev and ev.available):
+                raise RequestError("evidence is not available with --adapter (the evidence head was trained on the base "
+                                   "model's states)" if getattr(self, "adapter", None) else
+                                   "evidence is not available for this model (no evidence_head.pt)")
+            for q in ev_q:
+                if q["type"] == "multi" or q.get("multi"):
+                    raise RequestError(f"question {q['name']!r}: evidence is not supported for multi")
+        return body, plans
+
+    def media_refused(self, body, pol):
+        """A request with media that this server or the request's other fields rule out -> RequestError, before any
+        media is decoded."""
+        if not getattr(self.backend, "media_kinds", ()):
+            raise RequestError("this server does not take media (basal-serve --mode eager or vllm with --media on, and "
+                               "a model that has an image / audio encoder)")
+        if pol is not None:
+            raise RequestError("early_exit is not available with media")
+        if any(q.get("evidence") for q in body["questions"].values() if isinstance(q, dict)):
+            raise RequestError("evidence is not available with media")
+        if getattr(self, "layout", "canonical") != "canonical":
+            raise RequestError(f"images and audio are read in the canonical layout only (this server: --layout "
+                               f"{self.layout})")
+
+    def engine_started(self):
+        """An engine call starts (the main lane or the long lane) -> its token for engine_done."""
+        if self.calls_running is None:
+            self.calls_running = {}
+        token = object()
+        self.calls_running[token] = time.perf_counter()
+        return token
+
+    def engine_done(self, token):
+        t0 = self.calls_running.pop(token, None)
+        if t0 is not None:
+            self.engine_seconds += time.perf_counter() - t0
+            self.engine_calls_done += 1
+
+    def liveness(self):
+        """-> (seconds the oldest engine call now running has run, seconds the oldest request queued now has waited);
+        0 for none."""
+        now = time.perf_counter()
+        call = max((now - t for t in (self.calls_running or {}).values()), default=0.0)
+        waited = max((now - w[1] for w in (self.waiting or {}).values() if w[0]), default=0.0)
+        return call, waited
+
+    def health(self):
+        """GET /health -> (body, status): 200 {"status": "ok", running, queued}; with --stall-s S, 503 {"status":
+        "stalled", ...} while an engine call has run longer than S seconds (a hung GPU call: a router stops sending
+        this replica requests until it answers 200 again)."""
+        body = {"status": "ok", **self.load()}
+        long = self.lane_load()
+        if long is not None:
+            body["long"] = long
+        stall = getattr(self, "stall_s", None)
+        if stall is not None:
+            call, _ = self.liveness()
+            if call > stall:
+                return dict(body, status="stalled", engine_call_s=round(call, 3)), 503
+        return body, 200
 
     def load(self):
         """GET /health: "queued" = requests waiting for the engine (every queue entry of their current engine work
         still in the main queue, the --scheduler backlog or the --long-lane queue); "running" = the other requests in
         flight (in an engine call, or in the server's own work before and after it). running + queued = 0: idle."""
         return {"running": self.in_flight - self.queued, "queued": self.queued}
+
+    def lane_load(self):
+        """GET /health's "long" (2.8, a server with a long lane; None without one): the requests of "queued" that wait
+        in the long lane's queue, and of "running" whose work is in a long-lane engine call. The main lane has the
+        rest: a load balancer sees it free while only long states run."""
+        if getattr(self, "long_tokens", None) is None:
+            return None
+        return {"running": self.long_running, "queued": self.long_queued}
 
     def started(self, entries):
         """Queue entries that go into an engine call: their requests are no longer queued (GET /health)."""
@@ -1480,6 +2177,10 @@ class Server:
             if wait and wait[0]:
                 wait[0] = False
                 self.queued -= 1
+                if wait[2] == "long":
+                    self.long_queued -= 1
+                    self.long_running += 1
+                self.queue_seconds += time.perf_counter() - wait[1]
 
     async def ask(self, branches, pol, cut=None, lane="main"):
         """Position probabilities of every prompt of every branch: [[probs per prompt] per branch]. cut: the number of
@@ -1491,10 +2192,13 @@ class Server:
         # entry, so the engine sees the request's record (its one-way fallback above max_record tokens)
         entries = [branches] if self.soam or lane == "long" or getattr(self, "two_way", None) \
             else [[b] for b in branches]
-        futs, wait = [], [True]  # this call waits (queued) until one of its entries starts an engine call
+        futs, wait = [], [True, time.perf_counter(), lane]  # this call waits (queued) until one of its entries starts an
+        # engine call (and since when, and in which lane)
         if self.waiting is None:
             self.waiting = {}
         self.queued += 1
+        if lane == "long":
+            self.long_queued += 1
         if lane == "main" and getattr(self, "gate", None) is not None:
             self.gate.main_add(len(entries))
         for e in entries:
@@ -1518,8 +2222,14 @@ class Server:
         finally:
             for fut in futs:
                 self.waiting.pop(fut, None)
+                if not fut.done():  # cancelled, or another entry failed: its queued work is dropped (forward)
+                    fut.cancel()
             if wait[0]:
                 self.queued -= 1
+                if lane == "long":
+                    self.long_queued -= 1
+            elif lane == "long":
+                self.long_running -= 1
         return outs
 
     def cut_of(self, q, branches):
@@ -1531,7 +2241,13 @@ class Server:
         cache = getattr(self.backend, "state_cache", None)
         if cache is None:
             return None
-        cut = self.state_cut(q) if getattr(self, "states_cached", True) else None
+        first = None  # the request's first prompt as encode tokenized it, with its question and option order
+        b = branches[0]
+        if (b[0] == 0 and not getattr(self, "iso", False) and not isinstance(b[3][0], str)
+                and getattr(self, "layout", "canonical") == "canonical"):
+            question, options = q["branches"][b[1]]
+            first = (b[3][0], question, [options[c] for c in b[2][0]])
+        cut = self.state_cut(q, first) if getattr(self, "states_cached", True) else None
         if getattr(self.backend, "prefix", False):
             if cut and cache.has(cache.key(branches[0][3][0][:cut])):
                 return cut
@@ -1546,7 +2262,7 @@ class Server:
         prompt and the user header "State:" / "Stan:"), checked against the prompt's token ids; None when not found."""
         head = FORMATS[self.fmt]["templates"][q["lang"]]["user"].split("{state}")[0]
         text = render(self.tok, q["state"], q["question"], q["options"], q["lang"], self.fmt)
-        i = text.find(head + q["state"]) if q["state"] else -1
+        i = text.find(head + defang(self.tok, q["state"])) if q["state"] else -1  # as rendered (special tokens broken)
         if i < 0:
             return None
         memo = self.__dict__.setdefault("_template_ids", {})
@@ -1558,21 +2274,58 @@ class Server:
             n -= 1
         return n or None
 
-    def state_cut(self, q):
+    def state_cut(self, q, first=None):
         """Tokens of the state prefix (chat template up to the end of the state) of a question's prompts, where the
         state cache keys a request; None when it cannot be found (the prompt does not contain the state as rendered).
         The state is found after the user message's header ("State:" / "Stan:"), not where its text first occurs (a
-        short state can also be a word of the system prompt)."""
+        short state can also be a word of the system prompt). first: (token ids, question, options) of one of the
+        request's prompts as encode tokenized it; the cut does not depend on the question, so its ids stand for the
+        whole prompt, and with tokenize-once only the state's last line is tokenized again: ids(text up to the end of
+        the state) = ids(text up to its last newline before a non-space character), the head of the prompt's own ids,
+        + the ids of the rest from that newline on without the newline's own (prompt.tokens_once's property). Without
+        first, or where that property cannot be applied, the prefix is tokenized whole as before."""
         head = FORMATS[self.fmt]["templates"][q["lang"]]["user"].split("{state}")[0]
-        text = render(self.tok, q["state"], q["question"], q["options"], q["lang"], self.fmt)
-        i = text.find(head + q["state"]) if q["state"] else -1
+        if first is None:
+            text = render(self.tok, q["state"], q["question"], q["options"], q["lang"], self.fmt)
+            full = None
+        else:
+            full, question, options = first
+            text = render(self.tok, q["state"], question, options, q["lang"], self.fmt)
+        shown = defang(self.tok, q["state"])  # the state as rendered (special tokens broken)
+        i = text.find(head + shown) if q["state"] else -1
         if i < 0:
             return None
-        full = self.tok(text, add_special_tokens=False).input_ids
-        pre = self.tok(text[: i + len(head) + len(q["state"])], add_special_tokens=False).input_ids
+        end = i + len(head) + len(shown)
+        if full is None:
+            full = self.tok(text, add_special_tokens=False).input_ids
+        else:
+            n = self._spliced_cut(text, end, full)
+            if n is not None:
+                return n or None
+        pre = self.tok(text[:end], add_special_tokens=False).input_ids
         while pre and full[: len(pre)] != pre:  # the last token merges with what follows: end one token earlier
             pre = pre[:-1]
         return len(pre) or None
+
+    def _spliced_cut(self, text, end, full):
+        """state_cut's length from full (the prompt's ids) and the ids of the text from the state's last newline on,
+        or None where tokenize-once's property does not hold here (no such newline, or tails that do not start with the
+        newline's ids)."""
+        nl = getattr(self, "once", None)
+        c = text.rfind("\n", 0, end - 1) if nl else -1  # the last newline before a character that is not whitespace
+        while c >= 0 and text[c + 1].isspace():
+            c = text.rfind("\n", 0, c)
+        if c < 0:
+            return None
+        tail, rest = self.tok([text[c:end], text[c:]], add_special_tokens=False).input_ids
+        k = len(full) - len(rest) + len(nl)  # full = ids(text[:c + 1]) + rest without the newline's own ids
+        if tail[: len(nl)] != nl or rest[: len(nl)] != nl or k < 0 or full[k:] != rest[len(nl):]:
+            return None
+        tail = tail[len(nl):]
+        n = 0
+        while n < len(tail) and k + n < len(full) and tail[n] == full[k + n]:
+            n += 1
+        return k + n
 
     def uncertain(self, q, perms, outs):
         """--orders auto: does a branch get its second option order? Yes/no branches (noul, multi labels, act on a
@@ -1596,6 +2349,12 @@ class Server:
 
     async def worker(self):
         loop = asyncio.get_running_loop()
+        # the queue of this loop (a server decided in process under several asyncio.run: a queue bound to an earlier
+        # loop would fail its first wait here and leave every request waiting; its entries move to the new one)
+        if getattr(self.queue, "_loop", None) not in (None, loop):
+            old, self.queue = self.queue, asyncio.Queue()
+            while not old.empty():
+                self.queue.put_nowait(old.get_nowait())
         # engine calls in flight: 2 for the CUDA graph engine (one call's host work overlaps the other's forwards)
         slots = asyncio.Semaphore(len(self.lanes) if getattr(self, "lanes", None)
                                   else max(1, getattr(self.backend, "inflight", 1)))
@@ -1664,6 +2423,13 @@ class Server:
             self.long_ready.set()
         while True:
             await self.long_ready.wait()
+            self.long_entries[:] = [e for e in self.long_entries if not e[2].done()]  # (cancelled: dropped)
+            if self.long_failed:  # (--long-lane auto after its engine call failed: the main lane answers them)
+                self.long_to_main(self.long_entries)
+                self.long_entries.clear()
+            if not self.long_entries:
+                self.long_ready.clear()
+                continue
             now, rate = time.perf_counter(), self.long_rate
             order = sorted(self.long_entries, key=lambda e: ((now - e[5]) / (e[6] * rate) + 1, -e[6]), reverse=True)
             batch, total = [], 0  # the highest response ratios first, up to LONG_BATCH requests / LONG_BATCH_TOKENS
@@ -1688,15 +2454,36 @@ class Server:
                     _answer(e[2], o)
                 self.long_rate = 0.8 * self.long_rate + 0.2 * (time.perf_counter() - t0) / max(total, 1)
             except Exception as ex:  # noqa: BLE001
-                _fail([e[2] for e in batch], ex)
+                if self.long_auto and not out_of_memory(ex):  # the default's long lane must not fail requests that the
+                    self.long_to_main(batch, ex)              # main lane answers: they, and later ones, go there
+                else:
+                    _fail([e[2] for e in batch], ex)
+
+    def long_to_main(self, batch, ex=None):
+        """--long-lane auto: its engine call failed (ex, not out of memory). Its requests go to the main queue, as
+        without the long lane, and so do the long requests after them; the error is logged once, with its traceback."""
+        if ex is not None and not self.long_failed:
+            self.long_failed = True
+            print(f"basal: the long lane failed ({type(ex).__name__}: {str(ex)[:300]}); long requests go to the main "
+                  "lane from now on (--long-lane off does so from the start)", file=sys.stderr, flush=True)
+            traceback.print_exception(type(ex), ex, ex.__traceback__, file=sys.stderr)
+        live = [e[:5] for e in batch if not e[2].done()]
+        self.gate.main_add(len(live))  # (the main lane's engine calls count them done)
+        for e in live:
+            self.queue.put_nowait(e)
 
     def lane_of(self, branches, longest, cut):
         """--long-lane: a request whose longest prompt has more than --long-tokens tokens goes to the long lane, unless
-        its state is in the state cache (then only its questions and options are computed, which is short work)."""
+        its state is in the state cache (then only its questions and options are computed, which is short work).
+        --long-lane auto: only while another client request is in flight. A request alone on the server (every request
+        of a sequential client) goes to the main lane, so its answer is the one --long-lane off gives: the long lane's
+        layered, uncompiled forward rounds differently in bf16 from the main lane's graphs."""
         if getattr(self, "long_tokens", None) is None or max(longest, default=0) <= self.long_tokens:
             return "main"
         cache = getattr(self.backend, "state_cache", None)
         if cache is not None and cut and cache.has(cache.key(branches[0][3][0][:cut])):
+            return "main"
+        if self.long_auto and (self.clients <= 1 or self.long_failed):  # --long-lane auto: alone on the server
             return "main"
         return "long"
 
@@ -1709,31 +2496,38 @@ class Server:
             slots.release()
             return
         self.started(batch)
+        live = [b for b in batch if not b[2].done()]  # (a cancelled request's entries cost the engine nothing)
         lanes = getattr(self, "lanes", None)
         backend = self.free_lanes.pop() if lanes else self.backend  # (slots: never more calls than lanes)
         try:
-            for pol in {b[3] for b in batch}:  # requests with the same early-exit policy run together
-                ix = [i for i, b in enumerate(batch) if b[3] == pol]
+            for pol in {b[3] for b in live}:  # requests with the same early-exit policy run together
+                ix = [i for i, b in enumerate(live) if b[3] == pol]
                 kw = {}
                 if getattr(backend, "streams", False):
-                    kw["done"] = lambda j, res, ix=ix: loop.call_soon_threadsafe(_answer, batch[ix[j]][2], res)
+                    kw["done"] = lambda j, res, ix=ix: loop.call_soon_threadsafe(_answer, live[ix[j]][2], res)
                 groups = []
                 for i in ix:  # (prompts, code ids[, state prefix length for the state cache])
-                    cut = batch[i][4] if len(batch[i]) > 4 else None
-                    groups.append((batch[i][0], batch[i][1]) + ((cut,) if cut else ()))
-                out = await loop.run_in_executor(None, functools.partial(backend.run_shared, groups, pol, **kw))
+                    cut = live[i][4] if len(live[i]) > 4 else None
+                    groups.append((live[i][0], live[i][1]) + ((cut,) if cut else ()))
+                call = self.engine_started()
+                try:
+                    out = await loop.run_in_executor(None, functools.partial(backend.run_shared, groups, pol, **kw))
+                finally:
+                    self.engine_done(call)
+                if len(out) != len(ix):  # a short result must not leave requests waiting (zip would drop them)
+                    raise RuntimeError(f"the engine returned {len(out)} results for {len(ix)} groups")
                 for i, o in zip(ix, out):
-                    _answer(batch[i][2], o)
+                    _answer(live[i][2], o)
         except Exception as e:  # noqa: BLE001
-            _fail([b[2] for b in batch], e)
+            _fail([b[2] for b in live], e)
         finally:
             if lanes:
                 self.free_lanes.append(backend)
             slots.release()
             if getattr(self, "gate", None) is not None:
                 self.gate.main_done(len(batch), time.perf_counter() - t_call)
-            if getattr(self, "backlog", None) is not None:  # seconds per prompt token, for the HRRN ratios
-                tokens = sum(max(map(len, b[0]), default=0) for b in batch)
+            if getattr(self, "backlog", None) is not None and live:  # seconds per prompt token, for the HRRN ratios
+                tokens = sum(max(map(len, b[0]), default=0) for b in live)
                 self.sched_rate = 0.8 * self.sched_rate + 0.2 * (time.perf_counter() - t_call) / max(tokens, 1)
 
     @staticmethod
@@ -1788,7 +2582,13 @@ class Server:
                                                      dict(m, max_soft_tokens=self.reread_image))
         return {j: (branches[j][2], o) for j, o in zip(redo, o2)}, n_tok, n_media
 
-    async def reread_pass(self, qs, branches, outs, longest, pol, lane):
+    def reread_branches(self, qs, branches, redo):
+        """--reread: the branches redo (indices) in the state_twice layout -> (branches, their prompt tokens)."""
+        again = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], list(branches[j][2]), "state_twice")
+                 for j in redo]
+        return again, self.encode(again)[0]
+
+    async def reread_pass(self, qs, branches, outs, longest, pol, lane, big=False):
         """--reread T: the single-branch choice and yes / no questions of a request whose longest prompt has at most
         --reread-max-tokens tokens and whose calibrated top probability is below T, read again in the state_twice
         layout (in the option orders read so far) -> ({branch index: (perms, position probabilities)}, prompt tokens)."""
@@ -1797,73 +2597,59 @@ class Server:
         redo = self.to_reread(qs, branches, outs)
         if not redo:
             return {}, 0
-        again = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], list(branches[j][2]), "state_twice")
-                 for j in redo]
-        n_tok = self.encode(again)[0]
+        again, n_tok = await self.in_prep(big, self.reread_branches, qs, branches, redo)
         o2 = await self.ask(again, pol, None, lane)  # (no state-cache cut: the state comes twice)
         return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok
 
     async def decide(self, body):
+        t0 = time.perf_counter()
+        orig = body
+        body, plans = self.admit(body)  # (every check that needs no engine work, before any)
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
             return await rank.decide(self, body)
-        t0 = time.perf_counter()
-        orig, plans = body, None
-        if any(tasks.is_task(q) for q in body["questions"].values()):  # classify / verify / compress / extract
-            body, plans = tasks.expand(body, self.max_options)
         pol = body.get("early_exit")
-        if pol is not None:
-            pol = str(pol)
-            allowed = sorted(getattr(self.backend, "policies", {}))
-            if pol not in allowed:
-                raise RequestError(f"early_exit={pol!r} not available (server mode must be fast-exit); "
-                                   f"allowed: {allowed}")
+        pol = None if pol is None else str(pol)
         state = body["state"]
-        if body.get("facts", "off") not in ("off", "auto"):
-            raise RequestError('facts must be "off" or "auto"')
         if body.get("facts") == "auto":  # append computed calendar / arithmetic facts (PL dates, gaps, VAT)
-            state = inject_facts(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
+            # (a regex pass over the whole state, linear in its length: off the event loop, which answers /health
+            # meanwhile)
+            text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+            if len(text) > FACTS_MAX_CHARS:
+                raise RequestError(f'facts "auto" reads a state of at most {FACTS_MAX_CHARS} characters, this one has '
+                                   f'{len(text)}: send "facts": "off" or a shorter state')
+            state = await asyncio.to_thread(inject_facts, text)
         if body.get("images") is not None:  # the alias of vLLM's structured-diffusion example
-            if body.get("media") is not None:
-                raise RequestError("give media or images, not both")
             body = dict(body, media=images_as_media(body["images"]))
-        m = self.media_of(body, pol)
-        lang = body.get("lang")  # the prompt language when the text alone does not show it (a state that is only media)
-        if lang is not None and lang not in ("pl", "en"):
-            raise RequestError('lang must be "pl" or "en"')
-        qs = to_items(state, body["questions"], self.max_options, force_lang=lang)
+        # (a request with media is decoded off the event loop; without, media_of is None at once)
+        m = self.media_of(body, pol) if body.get("media") is None else \
+            await asyncio.get_running_loop().run_in_executor(None, self.media_of, body, pol)
+        qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
         gates = ask_gates(orig["questions"], qs)
         for q in qs:
             stored_fallback(self.cal, q)
-        cap = getattr(self.backend, "max_codes", None)  # an engine that reads fewer option codes (Ollama: 20)
-        for q in qs:
-            if cap is not None and len(q["options"]) > cap:
-                raise RequestError(f"question {q['name']!r}: {len(q['options'])} options, but "
-                                   f"{type(self.backend).__name__} reads at most {cap} "
-                                   f"({self.backend.max_codes_reason})")
-        # (question index, branch index, perms, prompts, code ids): every branch in the first pass's option orders
-        branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
+        big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
+            branches = await self.in_prep(big, self.branches_of, qs)
             outs, n_tok, longest, n_media = await self.ask_media(qs, branches, m)
         else:
-            qs, branches, outs, n_tok, longest, truncation, cut, lane = await self.ask_text(body, qs, branches, pol)
+            qs, branches, outs, n_tok, longest, truncation, cut, lane = await self.ask_text(body, qs, None, pol, big)
         second = []
         if self.orders == "auto":  # the reversed option order, only for the branches that are uncertain in order 1
             redo = [j for j, (b, o) in enumerate(zip(branches, outs)) if self.uncertain(qs[b[0]], b[2], o)]
-            second = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], [branches[j][2][0][::-1]])
-                      for j in redo]
-            if second:
+            if redo:
+                second, n2 = await self.in_prep(big, self.second_order, qs, branches, redo, m is None)
                 if m is not None:
                     o2, n2, _, nm2 = await self.ask_media(qs, second, m)
                     n_tok, n_media = n_tok + n2, n_media + nm2
                 else:
-                    n_tok += self.encode(second)[0]
+                    n_tok += n2
                     o2 = await self.ask(second, pol, cut, lane)
                 for j, b2, o in zip(redo, second, o2):
                     branches[j][2].extend(b2[2]); outs[j] = outs[j] + o
         reread = None
         if getattr(self, "reread", None) is not None and m is None:  # a second read of the uncertain short answers
-            reread, n2 = await self.reread_pass(qs, branches, outs, longest, pol, lane)
+            reread, n2 = await self.reread_pass(qs, branches, outs, longest, pol, lane, big)
             n_tok += n2
         elif getattr(self, "reread_image", None) is not None and m is not None:  # ... with the image at more tokens
             reread, n2, nm2 = await self.reread_image_pass(qs, branches, outs, m)
@@ -1879,10 +2665,17 @@ class Server:
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
             out = tasks.finish(out, orig, plans, self.cal, a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-        if gates:
+        out = await self.second_readout(orig, out, qs)
+        if gates:  # (after a second readout: the gates read the answers the request gets)
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
+        return out
+
+    async def second_readout(self, body, out, qs):
+        """The answers of a request after its readout, before ask_if decides which are skipped: as they are here; the
+        think server (basal/think.py) reads its routed questions again. qs: the questions as the readout read them
+        (to_items over the state it saw: facts appended, task questions expanded)."""
         return out
 
     @reads_request
@@ -1892,34 +2685,32 @@ class Server:
             return None
         from .media import decode, detail_tokens
         kinds = getattr(self.backend, "media_kinds", ())
-        if not kinds:
-            raise RequestError("this server does not take media (basal-serve --mode eager or vllm with --media on, and "
-                               "a model that has an image / audio encoder)")
-        if pol is not None:
-            raise RequestError("early_exit is not available with media")
-        if any(q.get("evidence") for q in body["questions"].values() if isinstance(q, dict)):
-            raise RequestError("evidence is not available with media")
+        self.media_refused(body, pol)  # (admitted already: a request decided without Server.admit)
         soft = detail_tokens(body.get("detail", "default"))
         images, audio, order = decode(body["media"], kinds, getattr(self.backend, "max_audio_s", None))
         return dict(images=images, audio=audio, kinds=order, max_soft_tokens=soft, detail=body.get("detail", "default"))
 
+    def media_pool(self):
+        """The thread of the engine's media calls: the engines read one media request at a time (a lock), so requests
+        waiting for it wait here, never in the default executor's threads, which the text batches need."""
+        if getattr(self, "_media_pool", None) is None:
+            self._media_pool = ThreadPoolExecutor(1, thread_name_prefix="basal-media")
+        return self._media_pool
+
     async def ask_media(self, qs, branches, m):
         """Position probabilities of every prompt of every branch, with the request's media -> (outs, prompt tokens,
         the longest prompt of each branch, media tokens)."""
-        if getattr(self, "layout", "canonical") != "canonical":
-            raise RequestError(f"images and audio are read in the canonical layout only (this server: --layout "
-                               f"{self.layout})")
         msgs, ids, where = [], [], []
         for j, b in enumerate(branches):
             q = qs[b[0]]
             question, options = q["branches"][b[1]]
             for perm, lid in zip(b[2], b[4]):
                 msgs.append(media_messages(q["state"], question, [options[c] for c in perm], m["kinds"], q["lang"],
-                                           self.fmt))
+                                           self.fmt, self.tok))
                 ids.append(lid)
                 where.append(j)
         limit = getattr(self, "context", None)
-        res = await asyncio.get_running_loop().run_in_executor(None, functools.partial(
+        res = await asyncio.get_running_loop().run_in_executor(self.media_pool(), functools.partial(
             self.backend.run_media, msgs, ids, m["images"], m["audio"], m["max_soft_tokens"], limit[0] if limit else None))
         outs, longest = [[] for _ in branches], [0] * len(branches)
         for j, (p, n, _) in zip(where, res):
@@ -1927,10 +2718,34 @@ class Server:
             longest[j] = max(longest[j], n)
         return outs, sum(n for _, n, _ in res), longest, sum(nm for _, _, nm in res)
 
-    async def ask_text(self, body, qs, branches, pol):
-        """The text path (as before media): prompts tokenized, the context checked (or the state truncated, which
-        rebuilds the questions and branches), the queue -> (questions, branches, outs, prompt tokens, the longest
-        prompt of each branch, truncation, state cut, lane)."""
+    def branches_of(self, qs):
+        """(question index, branch index, perms, prompts, code ids): every branch in the first pass's option orders."""
+        return [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
+
+    def second_order(self, qs, branches, redo, text=True):
+        """--orders auto: the branches redo (indices) in the reversed option order -> (branches, their prompt tokens:
+        tokenized for the text path, 0 for media)."""
+        second = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], [branches[j][2][0][::-1]])
+                  for j in redo]
+        return second, self.encode(second)[0] if text else 0
+
+    async def ask_text(self, body, qs, branches, pol, big=False):
+        """The text path (as before media): prompts rendered and tokenized, the context checked (or the state
+        truncated, which rebuilds the questions and branches: prepare_text, in the preparation thread when big); then
+        the queue -> (questions, branches, outs, prompt tokens, the longest prompt of each branch, truncation, state
+        cut, lane)."""
+        qs, branches, n_tok, longest, truncation, cut, lane = await self.in_prep(big, self.prepare_text, body, qs,
+                                                                                 branches)
+        outs = await self.ask(branches, pol, cut, lane)
+        if lane == "long" and self.long_failed:  # (--long-lane auto: its failed call left this request to the main lane)
+            lane = "main"
+        return qs, branches, outs, n_tok, longest, truncation, cut, lane
+
+    def prepare_text(self, body, qs, branches=None):
+        """ask_text's work before the queue (in the preparation thread) -> (questions, branches, prompt tokens, the
+        longest prompt of each branch, truncation, state cut, lane)."""
+        if branches is None:
+            branches = self.branches_of(qs)
         n_tok, longest = self.encode(branches)
         truncation, limit, orig, excess = None, getattr(self, "context", None), qs[0]["state"], 0
         for _ in range(2):  # --context-overflow truncate: the state's head and tail, the questions and options whole
@@ -1941,18 +2756,18 @@ class Server:
             if t is None:
                 break
             truncation = t
-            langs = [q["lang"] for q in qs]
-            qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
-            for q, lang in zip(qs, langs):
-                q["lang"] = lang  # the language of the whole state
+            langs = {q["name"]: q["lang"] for q in qs}
+            qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), langs=langs)
+            for q in qs:
+                q["lang"] = langs[q["name"]]  # the language of the whole state
                 stored_fallback(self.cal, q)
             branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
             n_tok, longest = self.encode(branches)
+        if truncation and any(body["questions"][q["name"]].get("evidence") for q in qs):
+            raise RequestError("evidence is not available for a state truncated to the context (shorten the state)")
         self.check_context(qs, branches, longest)
         cut = self.cut_of(qs[0], branches)
-        lane = self.lane_of(branches, longest, cut)
-        outs = await self.ask(branches, pol, cut, lane)
-        return qs, branches, outs, n_tok, longest, truncation, cut, lane
+        return qs, branches, n_tok, longest, truncation, cut, self.lane_of(branches, longest, cut)
 
     async def assemble(self, body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
                        reread=None):
@@ -1994,17 +2809,10 @@ class Server:
                 plain_limits(ans, q, probs, conf, self.cal)
             answers[q["name"]] = ans
         ev_q = [q for q in qs if body["questions"][q["name"]].get("evidence")]
-        if ev_q and truncation:
-            raise RequestError("evidence is not available for a state truncated to the context (shorten the state)")
-        if ev_q:  # evidence spans: character offsets into the request's state (facts block excluded)
-            if not (self.evidence and self.evidence.available):
-                raise RequestError("evidence is not available with --adapter (the evidence head was trained on the base "
-                                   "model's states)" if getattr(self, "adapter", None) else
-                                   "evidence is not available for this model (no evidence_head.pt)")
+        if ev_q:  # evidence spans: character offsets into the request's state (facts block excluded; admitted: a
+            # head of this model, no multi question, a state not truncated)
             limit = len(_text(body["state"])) if body.get("facts") == "auto" else None
             for q in ev_q:
-                if q["type"] == "multi" or q.get("multi"):
-                    raise RequestError(f"question {q['name']!r}: evidence is not supported for multi")
                 answers[q["name"]]["evidence"] = await loop.run_in_executor(
                     None, self.evidence.spans, q["state"], q["question"], q["options"], q["lang"], limit)
         if getattr(self, "cal_unvalidated", None):  # the calibration was fitted on other option orders
@@ -2026,22 +2834,40 @@ class Server:
         out["usage"]["longest_prompt_tokens"] = max(longest, default=0)
         if truncation:
             out["usage"]["truncated"] = truncation
-        if getattr(self, "long_tokens", None) is not None:
-            out["usage"]["lane"] = lane
+        if getattr(self, "long_tokens", None) is not None and (lane == "long" or not self.long_auto):
+            out["usage"]["lane"] = lane  # (auto: only when it took the long lane; the main lane's answer is as off's)
         if self.log:
             self.log_decision(body, out)
         return out
 
     def log_decision(self, body, out):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
-        feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here."""
-        h = hashlib.sha256(json.dumps([body.get("state"), body.get("questions")], sort_keys=True,
-                                      ensure_ascii=False, default=str).encode()).hexdigest()
+        feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
+        request_sha256: the sha256 of the request's state and questions, and of its media and language when it has
+        them; the "images" alias is keyed as the media items it stands for (the think server logs the request as it
+        came, decide() as it turned it into media)."""
+        payload = [body.get("state"), body.get("questions")]
+        items = body.get("media") if body.get("media") is not None else \
+            images_as_media(body["images"]) if body.get("images") is not None else []
+        media = [hashlib.sha256(str(m.get("data", "") if isinstance(m, dict) else m).encode()).hexdigest()
+                 for m in items]
+        if media or body.get("lang"):  # (a request without them keeps the key it always had)
+            payload += [media, body.get("lang")]
+        h = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+        def finite(v):  # a NaN / inf would be written as the non-standard JSON tokens NaN / Infinity
+            if isinstance(v, float):
+                return v if math.isfinite(v) else None
+            if isinstance(v, dict):
+                return {k: finite(x) for k, x in v.items()}
+            if isinstance(v, (list, tuple)):
+                return [finite(x) for x in v]
+            return v
         rec = {"ts": time.time(), "model": self.name, "request_sha256": h, "reviewed": None,
                "answers": {k: {f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
                                                                     "tools", "probabilities", "confidence")}
                            for k, a in out["answers"].items()}}
-        self.log.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self.log.write(json.dumps(finite(rec), ensure_ascii=False) + "\n")
 
 
 def add_engine_args(ap):
@@ -2212,7 +3038,8 @@ def add_engine_args(ap):
                     help="CUDA graph engine and --mode mlx: keep the keys and values of request states on the GPU "
                          "up to this many GB (least recently used evicted); a later request with the same state "
                          "computes only its questions and options, one whose state begins with a cached one only its "
-                         "new tokens (0: off)")
+                         "new tokens (0: off). The cache is shared by all clients: a client can tell from the response "
+                         "time whether a state it guesses is cached")
     ap.add_argument("--state-cache-lock", dest="state_cache_lock", choices=["off", "on"], default="off",
                     help="--state-cache-gb in the CUDA graph engine: on continues cached states under the engine's "
                          "launch lock, which removes a rare HTTP 500 under concurrent requests (a torch.compile "
@@ -2271,8 +3098,9 @@ def add_engine_args(ap):
     ap.add_argument("--nvfp4-scope", dest="nvfp4_scope", choices=["all", "mlp"], default="all",
                     help="--mode nvfp4 with --nvfp4-amax: all decoder projections, or gate / up / down only")
     ap.add_argument("--fp8-accum", dest="fp8_accum", choices=["fast", "full"], default="fast",
-                    help="FP8 checkpoints in the CUDA graph engine: cuBLAS fast accumulation (rounding depends on the "
-                         "batch's kernel) or full accumulation (decisions independent of batching, as --deterministic)")
+                    help="FP8 checkpoints in the CUDA graph engine: cuBLAS fast or full accumulation. Under load the "
+                         "answers depend on the batch with either; --deterministic (full, one request per forward) "
+                         "makes them independent of it")
     ap.add_argument("--context-overflow", dest="context_overflow", choices=["truncate", "refuse"], default="truncate",
                     help="a prompt longer than the context: truncate = drop the middle of the state (its head and tail "
                          "kept, the questions and options whole; marked in usage.truncated), refuse = HTTP 422")
@@ -2282,11 +3110,15 @@ def add_engine_args(ap):
     ap.add_argument("--scheduler", choices=["auto", "on", "off"], default="auto",
                     help="CUDA graph engine: requests whose longest prompt has more than --long-tokens tokens wait in a "
                          "backlog and join engine calls in HRRN order, a bounded amount per call, so short requests do "
-                         "not queue behind them (auto: on; off with --long-lane or --deterministic)")
-    ap.add_argument("--long-lane", dest="long_lane", choices=["on", "off"], default="off",
+                         "not queue behind them (auto: on; off with --long-lane on or --deterministic)")
+    ap.add_argument("--long-lane", dest="long_lane", choices=["auto", "on", "off"], default="auto",
                     help="CUDA graph engine: requests whose longest prompt has more than --long-tokens tokens run in a "
                          "lane of their own, one at a time and one decoder layer at a time, giving the GPU to the "
-                         "batches of short requests (whose answers then do not wait for a long document)")
+                         "batches of short requests (whose answers then do not wait for a long document). auto (the "
+                         "default, 2.8): where it applies (not two-way models, --lanes, --deterministic, or Qwen3.5 "
+                         "without --long-lane-gdn on), and only while another request is in flight: a request alone "
+                         "on the server, as every request of a sequential client, is answered by the main lane as with "
+                         "off. on: every long request (refused where it does not apply). off: never")
     ap.add_argument("--long-lane-gdn", dest="long_lane_gdn", choices=["on", "off"], default="off",
                     help="--long-lane with a Qwen3.5 (Gated DeltaNet) model such as basal-omni-pico: on = serve the "
                          "long lane (opt-in), off = refuse it. Its bf16 answers are a little further from float32 than "
@@ -2318,6 +3150,17 @@ def add_engine_args(ap):
     return ap
 
 
+def _positive(kind):
+    """argparse type: a number of kind above 0."""
+    def read(text):
+        v = kind(text)
+        if not (v > 0 and math.isfinite(v)):
+            raise argparse.ArgumentTypeError(f"must be a number above 0, got {text!r}")
+        return v
+    read.__name__ = kind.__name__
+    return read
+
+
 def parser():
     ap = argparse.ArgumentParser(description="basal typed-decision server")
     add_engine_args(ap)
@@ -2327,16 +3170,43 @@ def parser():
                     help="calibration file (default: <model>/CALIBRATION.<engine>.json if shipped, else "
                          "CALIBRATION.json; fit your own with basal-calibrate)")
     ap.add_argument("--strict-calibration", dest="strict_calibration", action="store_true",
-                    help="refuse to start when the --calibration file was fitted on another model or revision "
-                         "(default: a warning)")
+                    help="refuse to start when the --calibration file was fitted on another model, on a revision "
+                         "with other model files (a commit to the card alone keeps it) or with another adapter "
+                         "(default: a warning, and its thresholds are not applied)")
     ap.add_argument("--log-decisions", dest="log_decisions", default=None, help="append a propensity log (JSONL)")
+    ap.add_argument("--max-body-mb", dest="max_body_mb", type=_positive(float), default=MAX_BODY_BYTES / 2**20,
+                    metavar="MB", help="a request body over MB megabytes (MiB) answers 413 before it is read whole. "
+                                       "Default %(default)g: the largest media request (8 items of 20 MB) fits")
+    ap.add_argument("--max-branches", dest="max_branches", type=_positive(int), default=MAX_BRANCHES, metavar="N",
+                    help="a request with more than N branches (a question counts 1, a multi question or a tool set "
+                         "one per label) answers 422 before it is rendered. Default %(default)s")
+    ap.add_argument("--max-requests", dest="max_requests", type=_positive(int), default=MAX_REQUESTS, metavar="N",
+                    help="at most N requests in flight at once (their bodies being read, queued, prepared or in the "
+                         "engine); one beyond them answers 503 (code OVERLOADED, Retry-After: 1) before its body is "
+                         "read. Default %(default)s")
+    ap.add_argument("--max-prompt-mb", dest="max_prompt_mb", type=_positive(float), default=MAX_PROMPT_MB,
+                    metavar="MB", help="a request whose prompts would hold more than MB MiB of text (each prompt holds "
+                                       "the state, its question and options; counted in characters before anything is "
+                                       "rendered, once per option order) answers 422. Default %(default)s")
+    ap.add_argument("--request-timeout", dest="request_timeout", type=_positive(float), default=None, metavar="S",
+                    help="a request not answered in S seconds answers 504 (code TIMEOUT); its work still queued is "
+                         "dropped, an engine call already running finishes. Default: none")
+    ap.add_argument("--stall-s", dest="stall_s", type=_positive(float), default=None, metavar="S",
+                    help="GET /health answers 503 {\"status\": \"stalled\"} while an engine call (main lane) has run "
+                         "longer than S seconds, so a router stops sending requests to this server until it answers "
+                         "again. Default: off")
     ap.add_argument("--rank-max-candidates", dest="rank_max_candidates", type=int, default=rank.MAX_CANDIDATES,
                     metavar="N", help="rank questions (experimental): at most N candidates per request, all its rank "
                                       "questions together (HTTP 422 above; every 50 take one engine request through "
                                       "the shared queue). Default %(default)s")
     ap.add_argument("--api-keys", default=None, metavar="PATH",
-                    help="JSON API key file; when set, require a key for every endpoint except GET /health")
+                    help="JSON API key file; when set, require a key for every endpoint except GET and HEAD /health")
     ap.add_argument("--cors-origins", default="", help="comma-separated browser origins allowed by CORS")
+    ap.add_argument("--allowed-hosts", dest="allowed_hosts", default=None, metavar="H[,H...]",
+                    help="the Host names a request may give (and the hosts of web pages that may call it), besides "
+                         "localhost / 127.0.0.1 / ::1; others answer 403. Default: checked only when bound to a "
+                         "loopback --host without --api-keys (a web page cannot reach the server through DNS "
+                         "rebinding); \"*\": never checked")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--error-format", dest="error_format", choices=["basal", "openai"], default="basal",
@@ -2410,6 +3280,14 @@ class Starting:
             self.httpd = None
 
 
+def error_code(e):
+    """The code of a failed request's error: INVALID_REQUEST (422), OVERLOADED (503 beyond --max-requests),
+    OUT_OF_MEMORY (503), TIMEOUT (504), INTERNAL_ERROR (500)."""
+    if isinstance(e, (Overloaded, TimedOut)):
+        return e.code
+    return {422: "INVALID_REQUEST", 503: "OUT_OF_MEMORY", 500: "INTERNAL_ERROR"}[http_status(e)]
+
+
 def error_body(e, error_format="basal"):
     """The body and status of a failed request: {"error": message, "code": code} (a 422 adds "detail"); with
     --error-format openai {"error": {"message", "type", "code"}}, the shape of OpenAI-style servers (vLLM's
@@ -2418,7 +3296,7 @@ def error_body(e, error_format="basal"):
     if error_format == "openai":
         kind = "validation_error" if status == 422 else "server_error"
         return {"error": {"message": str(e), "type": kind, "code": status}}, status
-    code = {422: "INVALID_REQUEST", 503: "OUT_OF_MEMORY", 500: "INTERNAL_ERROR"}[status]
+    code = error_code(e)
     body = {"error": str(e), "code": code}
     if status == 422:
         body["detail"] = [{"loc": ["body"], "msg": str(e), "type": "value_error"}]
@@ -2433,56 +3311,77 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     from contextlib import asynccontextmanager, nullcontext
 
     from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+    from starlette.requests import ClientDisconnect
     from starlette.responses import JSONResponse, PlainTextResponse
     from starlette.routing import Route
     from . import __version__
     from . import decisions as dec
     counts = {"requests": 0, "failed": 0, "seconds": 0.0}  # GET /metrics
+    failures = dict.fromkeys(ERROR_CODES, 0)  # failed requests by error_code (an invalid request, overload, the engine)
     cache_seen = {"stats": None, "at": 0}  # the last state-cache snapshot /metrics read, and its Unix time
 
-    def failed(e):
+    def logged(e):
+        """The failed request on stderr: one line, plus the traceback for a server error (HTTP 500), whose cause is
+        in the server (the line alone hid a TypeError deep in the engine). The reply never carries the traceback."""
         print(f"basal: request failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
+        if http_status(e) == 500:
+            traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
+            sys.stderr.flush()
         if isinstance(e, torch.OutOfMemoryError):  # the failed forward's blocks back to the GPU: kept by the
             torch.cuda.empty_cache()  # allocator, they failed the next requests too (ultra, 20 Oct)
-        body, status = error_body(e, error_format)
-        return JSONResponse(body, status_code=status)
+        return e
 
-    async def systemone(request):
-        try:
-            body = await request.json()
-        except ValueError as e:  # not JSON (or not UTF-8)
-            return failed(RequestError(f"the request body is not valid JSON: {e}"))
-        t = time.perf_counter()
-        counts["requests"] += 1
-        try:
-            return JSONResponse(await srv.serve(body))
-        except Exception as e:  # noqa: BLE001
-            counts["failed"] += 1
-            return failed(e)
-        finally:
-            counts["seconds"] += time.perf_counter() - t
+    def retry(e):  # (an overloaded server: when to ask again)
+        return {"Retry-After": "1"} if isinstance(e, Overloaded) else None
 
-    async def decisions(request):
-        """POST /v1/decisions (OpenAI's Decisions API, basal/decisions.py): the System One request it stands for,
-        decided as POST /v1/systemone; errors in OpenAI's shape (400 for an invalid request)."""
-        t = time.perf_counter()
-        counts["requests"] += 1
-        try:
+    def failed(e):
+        body, status = error_body(logged(e), error_format)
+        return JSONResponse(body, status_code=status, headers=retry(e))
+
+
+    def route(answer, error):
+        """A decision route: the body read once (request_json) within --max-requests (a Slot taken before it is
+        read: a request beyond them is refused before its body is read, and one admitted keeps its place until its
+        serve takes it over: ADMITTED), answer(body) -> its JSON response, error(e) -> the response of a failure; every
+        request counted for /metrics (a body that is not JSON too). A client that disconnects, while it sends the
+        body or while its request is served (until_disconnect: its queued work is dropped), gets the 499 that nobody
+        reads; that is no failure."""
+        async def handle(request):
+            t = time.perf_counter()
+            counts["requests"] += 1
+            slot = None
             try:
-                body = await request.json()
-            except ValueError as e:  # not JSON (or not UTF-8)
-                raise RequestError(f"the request body is not valid JSON: {e}") from None
-            s1, specs = dec.to_systemone(body)
-            return JSONResponse(dec.to_decision(await srv.serve(s1), specs))
-        except Exception as e:  # noqa: BLE001
-            counts["failed"] += 1
-            print(f"basal: request failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
-            if isinstance(e, torch.OutOfMemoryError):
-                torch.cuda.empty_cache()
-            status = 400 if isinstance(e, RequestError) else http_status(e)
-            return JSONResponse(dec.error_body(e, status), status_code=status)
-        finally:
-            counts["seconds"] += time.perf_counter() - t
+                slot = Slot(srv) if hasattr(srv, "overloaded") else None  # (a server stand-in without the cap)
+                body = await request_json(request)
+                ADMITTED.set(slot)  # (this request's task: its serve task copies it)
+                out = await until_disconnect(request, answer(body))
+                return JSONResponse(*CLIENT_GONE) if out is None else JSONResponse(out)
+            except ClientDisconnect:  # the client left while sending the body: as when it leaves later (not a 500)
+                return JSONResponse(*CLIENT_GONE)
+            except Exception as e:  # noqa: BLE001
+                counts["failed"] += 1
+                failures[error_code(e)] += 1
+                return error(e)
+            finally:
+                if slot is not None:
+                    slot.release()  # (nothing once serve has taken it over)
+                counts["seconds"] += time.perf_counter() - t
+        return handle
+
+    async def as_decision(body):
+        """POST /v1/decisions (OpenAI's Decisions API, basal/decisions.py): the System One request it stands for,
+        decided as POST /v1/systemone."""
+        check_json(body, finite=())  # (to_systemone reads it recursively)
+        s1, specs = dec.to_systemone(body)
+        return dec.to_decision(await srv.serve(s1), specs)
+
+    def decision_failed(e):
+        """An error of /v1/decisions in OpenAI's shape (400 for an invalid request)."""
+        status = 400 if isinstance(logged(e), RequestError) else http_status(e)
+        return JSONResponse(dec.error_body(e, status), status_code=status, headers=retry(e))
+
+    systemone, decisions = route(lambda body: srv.serve(body), failed), route(as_decision, decision_failed)
 
     async def models(_):
         return JSONResponse(models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps,
@@ -2495,10 +3394,23 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                                            context={"limit": srv.context[0] if srv.context else None,
                                                     "overflow": srv.overflow, "truncate_head": srv.trunc_head},
                                            adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
-                                           buckets=srv.cal.get("temperature_per_bucket")))
+                                           buckets=srv.cal.get("temperature_per_bucket"),
+                                           revision=getattr(srv, "revision", None),
+                                           model_files=getattr(srv, "model_files", None)))
 
     async def health(_):
-        return JSONResponse({"status": "ok", **srv.load()})
+        body, status = srv.health() if hasattr(srv, "health") else ({"status": "ok", **srv.load()}, 200)
+        return JSONResponse(body, status_code=status)
+
+    def lanes(load, long):
+        """--long-lane: the requests waiting / running by lane (2.8), in families of their own so that a sum over
+        basal_requests_waiting stays the total."""
+        if long is None:
+            return []
+        return [("basal_lane_requests_waiting", "basal_requests_waiting by lane (main + long = the total)", "gauge",
+                 [({"lane": "main"}, load["queued"] - long["queued"]), ({"lane": "long"}, long["queued"])]),
+                ("basal_lane_requests_running", "basal_requests_running by lane (long: in a long-lane engine call)",
+                 "gauge", [({"lane": "main"}, load["running"] - long["running"]), ({"lane": "long"}, long["running"])])]
 
     async def metrics(_):
         """Prometheus metrics (2.5): the engine version and the served model, requests waiting / running (also under
@@ -2512,11 +3424,26 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
              ("basal_requests_running", "requests in flight, not waiting", "gauge", [({}, load["running"])]),
              ("vllm:num_requests_waiting", "as basal_requests_waiting (vLLM's name)", "gauge", [({}, load["queued"])]),
              ("vllm:num_requests_running", "as basal_requests_running (vLLM's name)", "gauge", [({}, load["running"])]),
+             *lanes(load, getattr(srv, "lane_load", lambda: None)()),
              ("basal_requests_total", "requests served (POST /v1/systemone, /v1/basal, /v1/decisions)", "counter",
               [({}, counts["requests"])]),
              ("basal_requests_failed_total", "requests answered with an error", "counter", [({}, counts["failed"])]),
+             ("basal_request_errors_total", "those errors by code (INVALID_REQUEST: the client's request; OVERLOADED, "
+              "TIMEOUT: the load; OUT_OF_MEMORY, INTERNAL_ERROR: the server)", "counter",
+              [({"code": c}, n) for c, n in failures.items()]),
              ("basal_request_seconds_total", "time spent on those requests", "counter",
               [({}, round(counts["seconds"], 6))])]
+        if hasattr(srv, "liveness"):  # where that time went: waiting for the engine, in its calls (main lane)
+            call, waited = srv.liveness()
+            m += [("basal_queue_wait_seconds_total", "time requests waited for the engine (until their first engine "
+                   "call)", "counter", [({}, round(srv.queue_seconds, 6))]),
+                  ("basal_engine_seconds_total", "time in engine calls (main lane)", "counter",
+                   [({}, round(srv.engine_seconds, 6))]),
+                  ("basal_engine_calls_total", "engine calls (main lane)", "counter", [({}, srv.engine_calls_done)]),
+                  ("basal_engine_call_running_seconds", "how long the oldest engine call running now has run (0: "
+                   "none; --stall-s: GET /health answers 503 above it)", "gauge", [({}, round(call, 3))]),
+                  ("basal_queue_oldest_seconds", "how long the oldest request waiting for the engine has waited",
+                   "gauge", [({}, round(waited, 3))])]
         cache = getattr(srv.backend, "state_cache", None)
         if cache is not None:
             st = cache.stats(blocking=False)
@@ -2553,12 +3480,32 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     routes = [Route("/v1/systemone", systemone, methods=["POST"]), Route("/v1/basal", systemone, methods=["POST"]),
               Route("/v1/decisions", decisions, methods=["POST"]), Route("/v1/models", models),
-              Route("/health", health), Route("/metrics", metrics), *mcp_routes]
-    return Starlette(routes=ui.routes(routes, counts) if ui is not None else routes, lifespan=lifespan)
+              Route("/health", health), Route("/health/", health), Route("/metrics", metrics), *mcp_routes]
+    limit = [Middleware(limit_body, getattr(srv, "max_body", MAX_BODY_BYTES))]  # (413 before a body is read whole)
+    return Starlette(routes=ui.routes(routes, counts) if ui is not None else routes, lifespan=lifespan,
+                     middleware=limit)
+
+
+def served_app(srv, a, mcp=None, ui=None):
+    """The ASGI app basal-serve runs: http_app behind the API keys (protect), request ids, the UI page and, when
+    auth.allowed_hosts says so (a loopback --host without --api-keys, or --allowed-hosts), the Host / Origin check."""
+    from .auth import ApiKeys, allowed_hosts, host_check, protect, request_ids
+    origins = [origin.strip() for origin in a.cors_origins.split(",") if origin.strip()]
+    app = protect(http_app(srv, a.mode, mcp, a.error_format, ui), ApiKeys(a.api_keys) if a.api_keys else None, origins)
+    app = request_ids(ui.page(app) if ui is not None else app)
+    hosts = allowed_hosts(a.host, getattr(a, "allowed_hosts", None), a.api_keys)
+    if hosts is not None:  # (outermost: a request from a page of another site is refused before anything reads it)
+        app = host_check(app, hosts, origins)
+        print(f"basal: requests must name {', '.join(sorted(hosts))} as their host (--allowed-hosts to widen)",
+              flush=True)
+    return app
 
 
 def main():
+    exit_on_sigterm()  # SIGTERM (kill, docker stop) runs the exit handlers: the merged adapter copy, the vLLM sidecar
     a = parser().parse_args()
+    if a.api_keys and not Path(a.api_keys).is_file():  # the file is re-read while running, so only a warning
+        print(f"warning: --api-keys {a.api_keys}: no such file; every request gets 401 until it exists", file=sys.stderr)
     refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3
     a.mode = a.mode or default_mode(a.model, a.revision)
     validate_quant(a.mode, a.quant)
@@ -2586,8 +3533,11 @@ def main():
     attn = getattr(srv.backend, "attn", None)
     rows = getattr(srv.backend, "compact_kernel", None)  # compact rows: their kernel, and the template prefix with them
     fwd = getattr(srv.backend, "forward", None)  # MLX: basal's forward (what it merged) or mlx-lm's
+    conv = getattr(srv.backend, "conv_kernel", None)  # Qwen3.5: the Gated DeltaNet convolution's kernel
+    fla = getattr(srv.backend, "fla_configs", None)  # Qwen3.5 on CUDA: fla's kernel configs pinned or timed
     info = (f" attention {attn}" if attn else "") + (f" compact rows {rows}" if rows else "") \
         + (" template prefix" if rows and getattr(srv.backend, "template", None) else "") \
+        + (f" convolution {conv}" if conv else "") + (f" fla configs {fla}" if fla else "") \
         + (f" forward {fwd}" if isinstance(fwd, str) else "") \
         + (" compute bfloat16" if getattr(srv.backend, "compute", None) == "bfloat16" else "") \
         + (f" adapter {srv.adapter.name} ({srv.backend.adapter_modules} layers)" if srv.adapter else "") \
@@ -2611,10 +3561,7 @@ def main():
         print(f"basal: web UI at http://{a.host}:{a.port}/ui" + (" (/ui/state needs an API key)" if a.api_keys else
               " (open to whoever reaches this port; --api-keys to require a key)")
               + ("; --ui full keeps the last 200 requests' text in memory for it" if a.ui == "full" else ""), flush=True)
-    from .auth import ApiKeys, protect, request_ids
-    origins = [origin.strip() for origin in a.cors_origins.split(",") if origin.strip()]
-    app = protect(http_app(srv, a.mode, mcp, a.error_format, ui), ApiKeys(a.api_keys) if a.api_keys else None, origins)
-    app = request_ids(ui.page(app) if ui is not None else app)
+    app = served_app(srv, a, mcp, ui)
     try:  # uvloop + httptools when available (uvicorn[standard]); plain asyncio otherwise
         import httptools  # noqa: F401
         import uvloop  # noqa: F401

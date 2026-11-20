@@ -7,6 +7,7 @@ import type {
   ChoiceAnswer,
   Criteria,
   DecisionResponse,
+  FallbackChoiceAnswer,
   Health,
   ImageInput,
   GuardDecision,
@@ -24,7 +25,7 @@ export interface BasalOptions {
   url?: string;
   /** Sends "Authorization: Bearer <key>" (servers behind a proxy, other /v1/systemone servers). */
   apiKey?: string;
-  /** Seconds, default 60. */
+  /** Seconds, default 60: the whole call, the response body included (a number > 0). */
   timeout?: number;
   /** Default early_exit of every request (--mode fast-exit servers, basal-1.0). */
   earlyExit?: RequestOptions["early_exit"];
@@ -48,11 +49,27 @@ export function complete<A>(answer: A): A {
   return answer;
 }
 
-const PL = /[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]|(?<![\p{L}\p{N}_])(?:i|w|z|nie|się|jest|na|do|że|od)(?![\p{L}\p{N}_])/gu;
+// lang_of of basal/presets.py: its \b is a Unicode word boundary, and (?-i:...) words count in lower case only (a
+// pattern of each kind here, as JavaScript before ES2025 has no inline flags; their matches cannot overlap).
+const W = "[\\p{L}\\p{N}_]";
+const word = (alternatives: string) => `(?<!${W})(?:${alternatives})(?!${W})`;
+const PL = [
+  new RegExp(`[ąćęłńóśźż]|${word("nie|się|sie|jest|są|że|ze|jak|czy|mnie|mam|mogę|moge|dla|przez|już|juz|ale|bo|też" +
+    "|tez|jestem|mój|moj|moje|moim|kiedy|dlaczego|proszę|prosze")}`, "giu"),
+  new RegExp(`${word("w|z|na|co|od|po|mi")}(?!/)`, "gu"),
+];
+const EN = [
+  new RegExp(word("the|and|is|are|of|my|it|in|for|not|this|that|with|you|your|me|can|cannot|does|please|have|has" +
+    "|was|be|how|why|where|what|when"), "giu"),
+  new RegExp(word("I"), "gu"),
+];
+const signs = (patterns: RegExp[], text: string) => patterns.reduce((n, p) => n + [...text.matchAll(p)].length, 0);
 
-/** "pl" when the text looks Polish (diacritics, common words), else "en" (as basal/presets.py). */
+/** "pl" when the text has more signs of Polish (diacritics, common words, also typed without diacritics) than common
+ *  English words, else "en": basal/presets.py's lang_of, checked on the cases of test/presets_fixture.json. */
 export function langOf(text: string): "pl" | "en" {
-  return [...(text ?? "").matchAll(PL)].length >= 2 ? "pl" : "en";
+  const t = text ?? "";
+  return signs(PL, t) > signs(EN, t) ? "pl" : "en";
 }
 
 /** Names of the ready question sets. */
@@ -93,7 +110,10 @@ export class Basal {
   constructor(options: BasalOptions = {}) {
     this.origin = (options.url ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
     this.url = `${this.origin}/v1/systemone`;
-    this.timeoutMs = (options.timeout ?? 60) * 1000;
+    const timeout = options.timeout ?? 60;
+    if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2 ** 32 - 1)
+      throw new RangeError(`timeout: a number of seconds > 0 (49 days at most), not ${String(timeout)}`);
+    this.timeoutMs = Math.max(1, Math.round(timeout * 1000));  // AbortSignal.timeout takes whole milliseconds
     this.headers = { "content-type": "application/json", ...(options.headers ?? {}) };
     if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
     this.fetchImpl = options.fetch ?? ((...a) => fetch(...a));
@@ -106,19 +126,20 @@ export class Basal {
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let r: Response;
-    try {
+    let text: string;
+    try {  // the body too: it can stall or break after the headers came
       r = await this.fetchImpl(`${this.origin}${path}`, {
         method,
         headers: this.headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: sig,
       });
+      text = await r.text();
     } catch (e) {
       if (timeout.aborted) throw new BasalError("timeout", `no answer in ${this.timeoutMs / 1000} s`, { cause: e });
       if (signal?.aborted) throw e;
       throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
     }
-    const text = await r.text();
     if (r.status !== 200) throw errorFromResponse(r.status, text);
     try {
       return JSON.parse(text);
@@ -145,18 +166,19 @@ export class Basal {
     return (await this.request(state, questions, options)).answers;
   }
 
-  /** One choice question. `criteria`: {key: description}, or a list of keys. */
+  /** One choice question. `criteria`: {key: description}, or a list of keys. Through basal-router --fallback the
+   *  answer may be the fallback LLM's (`answered_by: "fallback"`, probabilities possibly null). */
   async choice(
     state: unknown,
     question: string,
     criteria: Criteria,
     extra: { coverage?: number; max_error?: number; option_keys?: "show" | "hide" } & CallOptions = {},
-  ): Promise<ChoiceAnswer> {
+  ): Promise<ChoiceAnswer | FallbackChoiceAnswer> {
     const { coverage, max_error, option_keys, ...options } = extra;
     // basal-serve reads a list of keys as the map {key: null}; other servers need the map
     const crit = Array.isArray(criteria) ? Object.fromEntries(criteria.map((k) => [k, null])) : criteria;
     const q = defined({ type: "choice", instructions: question, criteria: crit, coverage, max_error, option_keys });
-    return (await this.decide(state, { q } as Questions, options))["q"] as ChoiceAnswer;
+    return (await this.decide(state, { q } as Questions, options))["q"] as ChoiceAnswer | FallbackChoiceAnswer;
   }
 
   /** One yes/no question; `sides.yes` and `sides.no` describe the two outcomes (optional). */
@@ -198,7 +220,7 @@ export class Basal {
     opts: { kind?: "input" | "output"; policy?: string | GuardPolicy; lang?: "pl" | "en"; maxError?: number } = {},
   ): Promise<GuardDecision & { answers: Record<string, Answer | null> }> {
     const answers = await this.preset(state, `guard_${opts.kind ?? "input"}`, opts.lang, opts.maxError);
-    return { ...guard(answers, opts.policy ?? "strict", opts.maxError), answers };
+    return { ...guard(answers, opts.policy ?? "strict", opts.maxError, opts.kind ?? "input"), answers };
   }
 
   /** Runs "route_intent" on `state`: the intent, or "human" on low confidence or abstain. */

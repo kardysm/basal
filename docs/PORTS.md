@@ -15,9 +15,13 @@ log behave as in `--mode fast`. Not available in the ports: the evidence output 
 ## Use
 
 ```bash
-# Apple Silicon, MLX
-uv venv --python 3.12 --allow-existing ~/basal-mlx && source ~/basal-mlx/bin/activate
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.5.3.tar.gz"
+# Apple Silicon, MLX: the native arm64 Python (uname -m prints arm64; x86_64 means the terminal runs under Rosetta).
+# An environment made earlier under Rosetta keeps its x86_64 packages: if
+#   grep -l x86_64 ~/basal-mlx/lib/python3*/site-packages/*.dist-info/WHEEL
+# lists any, make it once with --clear in place of --allow-existing
+uv python install cpython-3.12-macos-aarch64-none
+uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-mlx && source ~/basal-mlx/bin/activate
+uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
 basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx --port 8000
 
 # Ollama: the -GGUF folder gives the tokenizer, chat template and calibration; Ollama serves the weights

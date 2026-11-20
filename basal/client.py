@@ -14,8 +14,10 @@ response (with "usage"). Keyword options of a method go into the question ("opti
 request fields ("facts", "lang", "think", "media", ...) are client defaults or keywords of decide.
 
 Errors follow the server's status codes, all a BasalError (a RuntimeError) with .status: InvalidRequest (422, change the
-request), OutOfMemory (503, the GPU ran out of memory; retried `retries` times, waiting backoff, 2 x backoff, ...) and
-ServerError (500 and any other status).
+request), OutOfMemory (503, the GPU ran out of memory; retried `retries` times, waiting backoff, 2 x backoff, ...),
+NotReady (an OutOfMemory: a 503 of a server still starting or with --max-requests in flight, or of a router with no
+replica ready; retried the same way), AuthError (a ServerError: 401 / 403, a missing, wrong or not permitted API key) and ServerError (500 and any
+other status). The message is the server's error text (an OpenAI-style error: "<type>: <message>").
 
 It also talks to other servers of the same /v1/systemone request shape, such as vLLM's structured-diffusion example
 (examples/features/structured_diffusion): `api_key` sends "Authorization: Bearer <key>", choice criteria given as a
@@ -56,13 +58,51 @@ class ServerError(BasalError):
     """500 or any other status."""
 
 
+class AuthError(ServerError):
+    """401 / 403: the API key is missing, wrong, or not allowed this route (a ServerError, as these were before)."""
+
+
+class NotReady(OutOfMemory):
+    """503 from a server still loading its model ({"status": "starting"}) or with --max-requests in flight (code
+    OVERLOADED), or a router with no replica ready: the same request succeeds later. An OutOfMemory, as it was before,
+    and retried the same way."""
+
+
 def _error(r):
     try:
-        message = r.json().get("error", r.text)
-    except (ValueError, AttributeError):
-        message = r.text
-    cls = {422: InvalidRequest, 503: OutOfMemory}.get(r.status_code, ServerError)
+        data = r.json()
+    except ValueError:
+        data = None
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):  # OpenAI-style: {"error": {"message", "type", ...}}
+        message = err.get("message") or r.text
+        message = f"{err['type']}: {message}" if err.get("type") else message
+    else:
+        message = r.text if err is None else err
+    starting = isinstance(data, dict) and (data.get("status") == "starting" or data.get("code") == "OVERLOADED") or (
+        isinstance(err, str) and "no basal replica is ready" in err)
+    if r.status_code in (401, 403):
+        cls = AuthError
+    elif r.status_code == 503:
+        cls = NotReady if starting else OutOfMemory
+    else:
+        cls = {422: InvalidRequest}.get(r.status_code, ServerError)
     return cls(r.status_code, message)
+
+
+def _json(r):
+    """The JSON of a 200 reply; a body that is not JSON (a proxy's HTML page) is a ServerError, as every other failure."""
+    try:
+        return r.json()
+    except ValueError:
+        raise ServerError(r.status_code, f"the reply is not JSON: {r.text[:200]!r}") from None
+
+
+def _answers(reply):
+    answers = reply.get("answers") if isinstance(reply, dict) else None
+    if not isinstance(answers, dict):
+        raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
+    return answers
 
 
 # Questions, for decide with several of them; the keyword options are the question's own fields (API.md, TASKS.md).
@@ -186,14 +226,15 @@ class Basal(_Client):
                  backoff=0.5, http=None, transport=None, api_key=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff)
         self.http = http or httpx.Client(timeout=timeout, transport=transport)
-        if api_key:
-            self.http.headers["Authorization"] = f"Bearer {api_key}"
+        self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
     def _send(self, method, url, **kw):
+        if self.auth:
+            kw["headers"] = {**self.auth, **kw.get("headers", {})}
         for attempt in range(self.retries + 1):
             r = self.http.request(method, url, **kw)
             if r.status_code == 200:
-                return r.json()
+                return _json(r)
             e = _error(r)
             if not isinstance(e, OutOfMemory) or attempt == self.retries:
                 raise e
@@ -205,7 +246,7 @@ class Basal(_Client):
 
     def decide(self, state, questions, **fields):
         """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, ...)."""
-        return {k: complete(a) for k, a in self.request(self._body(state, questions, fields))["answers"].items()}
+        return {k: complete(a) for k, a in _answers(self.request(self._body(state, questions, fields))).items()}
 
     def _one(self, state, q):
         return self.decide(state, {"q": q})["q"]
@@ -222,7 +263,7 @@ class Basal(_Client):
         support, "reason", "checks"} plus "answers". max_error takes the thresholds from the model's calibration."""
         from .presets import guard
         answers = self.preset(state, "guard_" + kind, lang, max_error)
-        return {**guard(answers, policy, max_error), "answers": answers}
+        return {**guard(answers, policy, max_error, expect=kind), "answers": answers}
 
     def route(self, state, lang=None, min_confidence=0.6, max_error=None):
         """Run route_intent on state -> presets.route(): the intent, or "human" on low confidence / abstain."""
@@ -253,14 +294,15 @@ class AsyncBasal(_Client):
                  backoff=0.5, http=None, transport=None, api_key=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff)
         self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport)
-        if api_key:
-            self.http.headers["Authorization"] = f"Bearer {api_key}"
+        self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
     async def _send(self, method, url, **kw):
+        if self.auth:
+            kw["headers"] = {**self.auth, **kw.get("headers", {})}
         for attempt in range(self.retries + 1):
             r = await self.http.request(method, url, **kw)
             if r.status_code == 200:
-                return r.json()
+                return _json(r)
             e = _error(r)
             if not isinstance(e, OutOfMemory) or attempt == self.retries:
                 raise e
@@ -270,7 +312,7 @@ class AsyncBasal(_Client):
         return await self._send("POST", self.url, json=body)
 
     async def decide(self, state, questions, **fields):
-        answers = (await self.request(self._body(state, questions, fields)))["answers"]
+        answers = _answers(await self.request(self._body(state, questions, fields)))
         return {k: complete(a) for k, a in answers.items()}
 
     async def _one(self, state, q):
@@ -283,7 +325,7 @@ class AsyncBasal(_Client):
     async def guard(self, state, kind="input", policy="strict", lang=None, max_error=None):
         from .presets import guard
         answers = await self.preset(state, "guard_" + kind, lang, max_error)
-        return {**guard(answers, policy, max_error), "answers": answers}
+        return {**guard(answers, policy, max_error, expect=kind), "answers": answers}
 
     async def route(self, state, lang=None, min_confidence=0.6, max_error=None):
         from .presets import route

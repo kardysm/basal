@@ -25,6 +25,14 @@ def tiny():
     return m
 
 
+def eager_shared(be, pack, lids):
+    """Readout of one packed row in a single eager masked forward (the reference for the masked graphs)."""
+    t, pp, sg, last, par = pack
+    h = be._forward_masked(torch.tensor([t], device=be.dev), be._mask_from_seg(torch.tensor([sg], device=be.dev), [par]),
+                           torch.tensor([pp], device=be.dev))[0, last]
+    return be._readout(h, lids)
+
+
 def separate(m, toks, lids):
     """Reference: one forward per prompt, full log-softmax over the vocabulary, softmax over the letters."""
     out = []
@@ -39,6 +47,12 @@ def test_pack():
     ids, pos, seg, last, par = GraphBackend._pack([[1, 2, 3, 4, 5], [1, 2, 3, 7, 8, 9]])
     assert ids == [1, 2, 3, 4, 5, 7, 8, 9] and pos == [0, 1, 2, 3, 4, 3, 4, 5]
     assert seg == [0, 0, 0, 1, 1, 2, 2, 2] and last == [4, 7] and par == [-1, 0, 0]
+
+
+def test_pack_cut_of_zero_is_no_cut():
+    """A cut of 0 tokens packs as no cut (as in 2.5.3), not as an empty root block."""
+    toks = [[1, 2, 3, 4, 5], [1, 2, 3, 7, 8, 9]]
+    assert GraphBackend._pack(toks, cut=0) == GraphBackend._pack(toks) == GraphBackend._pack(toks, cut=None)
 
 
 def test_pack_trie_shares_nested_prefixes():
@@ -86,7 +100,7 @@ def test_soam_many_branches_equal_separate():
         be.LENS = lens
         units = be._units([(toks, lids)])
         assert len(units) == 1
-        probs = [be._eager_shared(pk, ul) if lens == [64] else be._long(pk, ul) for pk, ul, k, a in units]
+        probs = [eager_shared(be, pk, ul) if lens == [64] else be._long(pk, ul) for pk, ul, k, a in units]
         res = GraphBackend._assemble([(toks, lids)], units, probs)[0]
         for r, e in zip(res, ref):
             assert torch.allclose(torch.tensor(r), e, atol=1e-5)
@@ -288,3 +302,124 @@ def test_graph_engine_keeps_the_compile_cache_across_reboots_unless_set(monkeypa
         except Exception:
             pass
         assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == tmp_default
+
+
+def test_backends_split_flat_readouts_with_one_helper():
+    """Every backend that reads groups as one flat list splits it with engine._split (one implementation), and the
+    engine keeps no test-only reference path."""
+    import inspect
+
+    import basal.engine as eng
+    src = inspect.getsource(eng)
+    assert src.count("out.append(flat[j: j + len(g[0])])") == 1  # in _split only
+    assert not hasattr(eng.GraphBackend, "_eager_shared")
+    assert eng._split([1, 2, 3, 4, 5], [([0, 0], None), ([0], None), ([0, 0], None)]) == [[1, 2], [3], [4, 5]]
+
+
+def test_mps_backend_gemma4_reads_the_sliding_window():
+    """--mode mps of a Gemma 4 model (basal-omni): states longer than the sliding window are read with the window in
+    the sliding layers (the engine's own Gemma 4 forward, as --mode eager), so every readout equals the model's own
+    forward of the prompt alone; a 4D trie mask through the transformers forward would let the sliding layers see the
+    whole state."""
+    import threading
+
+    from basal.gemma4 import Gemma4Forward
+    from test_gemma4_graph import tiny as gtiny
+    m = gtiny("e4b", torch.float32)  # window 5
+    be = MPSStub(m)
+    be.g4, be.lock = Gemma4Forward(m), threading.Lock()
+    be.head, be.softcap = m.lm_head, m.config.final_logit_softcapping
+    state = [1, 5, 9, 11, 3, 4, 6, 12, 13, 14, 15, 16]
+    g1 = ([state + [20 + q, 21, 30 + o, 31 - o] for q in range(2) for o in range(2)], [[7, 8]] * 4)
+    g2 = ([state + [22, 23]], [[7, 8, 9]])
+    out = be.run_shared([g1, g2])
+    for (toks, lids), res in zip([g1, g2], out):
+        for r, e in zip(res, separate(m, toks, lids)):
+            assert torch.allclose(torch.tensor(r), e.float(), atol=1e-5)
+
+
+def test_code_rows_kept_within_their_budget(monkeypatch):
+    """The fp32 code rows of each option-code set are cached in least-recently-used order within WROWS_BYTES (every set
+    was kept for good), and the readouts are the same with a cache too small for one set."""
+    import basal.readout as eng
+    m = tiny()
+    be = Stub(m)
+    be.tok = type("Tok", (), {"pad_token_id": 0})()
+    sets = [list(range(3, 3 + k)) for k in range(2, 12)]
+    full = [be._readout(torch.randn(1, m.config.hidden_size, generator=torch.Generator().manual_seed(k)), [ids])
+            for k, ids in enumerate(sets)]
+    assert len(be._wrows) == len(sets)  # the default budget holds them all here
+    monkeypatch.setattr(eng, "WROWS_BYTES", 4 * m.config.hidden_size * 6)  # room for a set of at most 6 rows
+    be._wrows.clear()
+    for k, ids in enumerate(sets):
+        got = be._readout(torch.randn(1, m.config.hidden_size, generator=torch.Generator().manual_seed(k)), [ids])
+        assert got == full[k]
+        assert sum(int(w[0].nbytes) for w in be._wrows.values()) <= max(eng.WROWS_BYTES, 4 * m.config.hidden_size * len(ids))
+    assert list(be._wrows) == [tuple(sets[-1])]  # the latest set; the older ones made room
+
+
+def test_eager_codes_read_back_once():
+    """The eager readout reads all prompts' code probabilities back at once (one copy to the host, not one per prompt),
+    each with the values of the prompt read alone; prompts with other code sets and counts in one call."""
+    import basal.engine as eng
+    m = tiny()
+    be = eng.EagerBackend.__new__(eng.EagerBackend)
+    be.head, be.softcap = m.lm_head, None
+    g = torch.Generator().manual_seed(0)
+    h = torch.randn(5, m.config.hidden_size, generator=g)
+    ids = [[3, 4], [3, 4], [5, 6, 7], [3, 4], [9, 10, 11, 12]]
+    calls, real = [], torch.Tensor.tolist
+    try:
+        torch.Tensor.tolist = lambda self: calls.append(1) or real(self)
+        got = be._codes(h, ids)
+    finally:
+        torch.Tensor.tolist = real
+    assert len(calls) == 1
+    for b, lid in enumerate(ids):
+        want = torch.softmax(h[b] @ m.lm_head.weight[lid].float().T, -1).tolist()
+        assert got[b] == want  # the prompt read alone, bit for bit
+
+
+def test_backend_capabilities_come_from_one_table():
+    """Every engine kind of server.MODES has its capabilities in engine.KIND_CAPS, every backend class names its kind,
+    and streams / inflight are read from there (vLLM's overlapping calls as its own)."""
+    import importlib
+    import re
+    from pathlib import Path
+
+    import basal.engine as eng
+    from basal import tpu
+    from basal.gdn_graph import GDNGraphBackend, GDNMPSBackend
+    from basal.server import MODES
+    assert {k for k, _, _ in MODES.values()} == set(eng.KIND_CAPS)
+    classes = [eng.EagerBackend, eng.GraphBackend, eng.ExitGraphBackend, eng.MPSBackend, eng.GGUFBackend,
+               eng.VLLMBackend, eng.SGLangBackend, eng.MLXBackend, eng.OllamaBackend, eng.LlamaCppBackend,
+               tpu.TPUBackend, GDNGraphBackend, GDNMPSBackend]
+    try:  # (basal/strix.py imports Triton at load)
+        classes.append(importlib.import_module("basal.strix").StrixHaloFastBackend)
+    except ImportError:
+        src = (Path(eng.__file__).parent / "strix.py").read_text()
+        assert re.search(r'class StrixHaloFastBackend\(GraphBackend\):(.|\n)*?\n    KIND = "strix"', src)
+    for cls in classes:
+        be = cls.__new__(cls)
+        caps = eng.KIND_CAPS[cls.KIND]
+        assert (be.streams, be.inflight) == (caps.streams, caps.inflight), cls.__name__
+    assert (eng.GraphBackend.__new__(eng.GraphBackend).inflight, GDNMPSBackend.__new__(GDNMPSBackend).inflight) == (2, 1)
+
+
+def test_mps_refuses_shared_prefixes_through_the_transformers_forward_of_a_sliding_model(monkeypatch):
+    """The C1 class: --mode mps sharing prefixes through one mask of the transformers forward (the engine's own Gemma 4
+    forward off) would read sliding-window layers whole: refused at construction; without sliding layers it builds."""
+    import pytest
+
+    import basal.engine as eng
+    from test_gemma4_graph import tiny as gtiny
+
+    def init(self, model_dir, *a, **kw):
+        self.model, self.g4 = (gtiny("e4b", torch.float32) if model_dir == "gemma" else tiny()), None
+    monkeypatch.setattr(eng.EagerBackend, "__init__", init)
+    with pytest.raises(ValueError, match="sliding-window layers would read whole states"):
+        eng.MPSBackend("gemma", device="cpu")
+    be = eng.MPSBackend("llama", device="cpu")
+    assert be.shared and be.state_cache is None and be.dev.type == "cpu"
+    assert eng.MPSBackend("gemma", device="cpu", shared=False).shared is False  # (eager forwards: whole prompts)

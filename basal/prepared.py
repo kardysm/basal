@@ -26,6 +26,7 @@ built for (basal-prepare --into-model). Downloading the model leaves prepared/ o
 auto fetches the one directory of its own key, if the repository has it (fetch).
 """
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -39,7 +40,7 @@ FILES = ("inductor.bin", "fla_configs.json", "manifest.json")
 # The compiled-code version, the basal version in the key: bump it when a release changes compiled / graph code (the
 # engine's layer functions); a patch that only changes Python around it keeps it, so the directories shipped in the
 # model repositories still load (2.5.1 keeps 2.5.0's). A new minor release sets its own (tests/test_prepared.py).
-PREPARED_ENGINE = "2.5.0"
+PREPARED_ENGINE = "2.8.0"
 
 
 def cache_root():
@@ -128,12 +129,33 @@ def fetch(repo, revision, fields):
     return m.parent
 
 
+TRUSTED = ("Remek",)  # publishers whose repositories' prepared kernels --prepared auto loads (BASAL_PREPARED_TRUST)
+
+
+def trusted(repo):
+    """Whether --prepared auto loads the prepared kernels a Hugging Face repository ships: compiled kernels are code the
+    compiler cache runs, a trust beyond reading tensor weights, so only for the publishers in BASAL_PREPARED_TRUST
+    (comma-separated owners, "*" = every one; default TRUSTED). A local model directory or --prepared <dir> is
+    trusted by whoever points to it; kernels basal-prepare wrote into the user cache are local too."""
+    env = os.environ.get("BASAL_PREPARED_TRUST")
+    owners = TRUSTED if env is None else tuple(o.strip() for o in env.split(",") if o.strip())
+    return "*" in owners or str(repo).split("/")[0] in owners
+
+
 def startup(model_dir, fields, spec="auto", model=None, revision=None):
     """basal-serve's prepared start-up -> what was loaded (load), or None: the directory locate finds, else with spec
-    "auto" and a Hugging Face model (`model` not a local path) the one fetched from its repository. A given path that
-    holds none for these fields stops the start."""
+    "auto" and a Hugging Face model (`model` not a local path) the one fetched from its repository. A Hugging Face
+    model of an untrusted publisher (trusted) loads neither: only the user cache. A given path that holds none for these
+    fields stops the start."""
+    hub = spec == "auto" and model is not None and not Path(model).exists()
+    if hub and not trusted(model):
+        d = locate(None, fields, str(cache_root() / key(fields)))  # (basal-prepare's own, on this machine)
+        if d is None:
+            print(f"basal: prepared kernels of {model} not loaded: its publisher is not trusted "
+                  f"(BASAL_PREPARED_TRUST={str(model).split('/')[0]} trusts it)", flush=True)
+        return load(d) if d is not None else None
     d = locate(model_dir, fields, spec)
-    if d is None and spec == "auto" and model is not None and not Path(model).exists():
+    if d is None and hub:
         d = fetch(model, revision, fields)  # shipped in the model's repository
     if d is None and spec not in ("auto", "off", None):
         raise SystemExit(f"--prepared {spec}: no prepared start-up for this model, mode and GPU there "
@@ -145,24 +167,80 @@ def load(d):
     """Loads a prepared directory before the engine compiles -> what was loaded (for the start-up line). Inductor's
     cache directory is set first, as the compiling engine sets it (engine.persist_compile_cache): the artifacts are
     written into that directory, so they must land where the engine then looks. A file that cannot be read (a broken
-    download) is left out: those kernels compile as without it."""
+    download) is left out: those kernels compile as without it. Every Inductor file is loaded (inductor.bin: the
+    kernels of basal-serve's default flags; inductor-<flags>.bin: of other flag sets, save): Inductor checks each
+    entry against its own key, so kernels of flags this start does not use only cost the reading."""
     from .engine import persist_compile_cache
     persist_compile_cache()
+    own_autotune_cache()
     out = {"dir": str(d)}
-    f = Path(d) / "inductor.bin"
-    if f.exists():
+    files, res = sorted(Path(d).glob("inductor*.bin")), []
+    for f in files:
         try:
-            info = torch.compiler.load_cache_artifacts(f.read_bytes())
-        except Exception as e:  # noqa: BLE001
-            out["inductor"] = f"not loaded ({type(e).__name__})"
-            return out
-        out["inductor"] = _count(info)
+            res.append(_count(torch.compiler.load_cache_artifacts(f.read_bytes())))
+        except Exception as e:  # noqa: BLE001  (the fla configs below are loaded all the same)
+            res.append(f"not loaded ({type(e).__name__})")
+    if res:  # (several flag sets: per file)
+        out["inductor"] = res[0] if len(res) == 1 else {f.name: r for f, r in zip(files, res)}
     f = Path(d) / "fla_configs.json"
     if f.exists():
         from . import gdn_graph
         gdn_graph.FLA_CONFIGS = f  # fla_pin reads it when the Qwen3.5 engine is built
         out["fla"] = str(f)
     return out
+
+
+def _under(path, root):
+    """A path outside the Inductor cache directory root -> its last two parts (<dir>/<file>, as torch names its cache
+    entries) under root; a path inside root, or none, as it is."""
+    if not path:
+        return path
+    p, r = os.path.abspath(path), os.path.abspath(root)
+    if p == r or p.startswith(r + os.sep):
+        return path
+    return os.path.join(r, *Path(p).parts[-2:])
+
+
+def _move_autotune_cache(kernel, root):
+    """A loaded kernel's source path and autotune cache entry, both under root (_under)."""
+    if getattr(kernel, "filename", None):
+        kernel.filename = _under(kernel.filename, root)
+    cache = getattr(getattr(kernel, "save_cache_hook", None), "__self__", None)
+    local = getattr(cache, "local_cache", None)
+    if isinstance(local, tuple) and len(local) == 2 and isinstance(local[1], str):
+        cache.local_cache = (local[0], _under(local[1], root))
+
+
+def own_autotune_cache():
+    """The autotune results of loaded kernels in this start's own Inductor cache only. A kernel that torch launches
+    statically comes out of inductor.bin as a pickled CachingAutotuner that kept the paths of the machine that compiled
+    it: its source file (filename) and the autotune cache entry its save hook writes, both in the builder's cache
+    (/tmp/basal-prepare/.cache/basal/torchinductor/... for the shipped directories). Such a kernel looked for its
+    autotune result there and missed it (load_cache_artifacts writes the prepared results into this start's cache),
+    timed its configs again at its first launch, kept that pick there, and read another user's pick when one was
+    there. Where that directory belongs to someone else or is read-only, the write raised and the launch failed.
+    Before torch rechecks such a kernel's autotune cache, both paths now move under this start's cache, to the same
+    <dir>/<file> as the loaded results: the kernel takes the prepared pick, as every other loaded kernel does, and
+    nothing is written outside this cache. Installed once; a torch without these internals is left as it is ->
+    whether it is installed."""
+    try:
+        from torch._inductor.runtime.runtime_utils import cache_dir
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    except ImportError:
+        return False
+    recheck = getattr(CachingAutotuner, "recheck_autotune_cache", None)
+    if recheck is None:
+        return False
+    if getattr(recheck, "basal_own_cache", False):
+        return True
+
+    @functools.wraps(recheck)
+    def own(self, *args, **kwargs):
+        _move_autotune_cache(self, cache_dir())
+        return recheck(self, *args, **kwargs)
+    own.basal_own_cache = True
+    CachingAutotuner.recheck_autotune_cache = own
+    return True
 
 
 def _count(info):
@@ -175,55 +253,97 @@ def _count(info):
     return 1
 
 
-def save(d, fields, fla=False):
-    """Writes the artifacts of this process's compiles (and fla's picked configs) into d with the manifest."""
+def inductor_file(flags=None):
+    """The Inductor file of one engine flag set in a prepared directory: inductor.bin for basal-serve's defaults (as
+    2.5.0 named it), inductor-<hash of the flags>.bin for others, so preparing one model with several flag sets
+    (the same key: the flags are not in it) adds their kernels instead of replacing them."""
+    if not flags:
+        return "inductor.bin"
+    h = hashlib.sha256(json.dumps(flags, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    return f"inductor-{h}.bin"
+
+
+def _replace(path, write):
+    """write(tmp) then rename it over path: an interrupted or concurrent save never leaves a truncated file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        out = write(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return out
+
+
+def save(d, fields, fla=False, flags=None):
+    """Writes the artifacts of this process's compiles (and fla's picked configs) into d with the manifest; flags:
+    the engine flags that differ from basal-serve's defaults (inductor_file). A directory prepared before for the
+    same key keeps its other flag sets' files."""
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
     saved = {}
     got = torch.compiler.save_cache_artifacts()
     if got is not None:
         data, info = got
-        (d / "inductor.bin").write_bytes(data)
+        _replace(d / inductor_file(flags), lambda p: p.write_bytes(data))
         saved["inductor"] = _count(info)
         saved["inductor_bytes"] = len(data)
     if fla:
         from .gdn_graph import fla_record
-        saved["fla_kernels"] = fla_record(d / "fla_configs.json")
-    files = sorted(p.name for p in d.iterdir() if p.name in FILES) + ["manifest.json"]
-    man = dict(fields=fields, key=key(fields), saved=saved, files=sorted(set(files)),
+        saved["fla_kernels"] = _replace(d / "fla_configs.json", fla_record)
+    try:
+        prev = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prev = {}
+    sets = prev.get("flag_sets", {}) if prev.get("fields") == fields else {}
+    sets[inductor_file(flags)] = flags or {}
+    files = sorted(p.name for p in d.iterdir() if p.name in FILES or p.name in sets) + ["manifest.json"]
+    man = dict(fields=fields, key=key(fields), saved=saved, files=sorted(set(files)), flag_sets=sets,
                created_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    (d / "manifest.json").write_text(json.dumps(man, indent=1, sort_keys=True))
+    _replace(d / "manifest.json", lambda p: p.write_text(json.dumps(man, indent=1, sort_keys=True)))
     return man
 
 
 def main(argv=None):
-    """basal-prepare: start the engine once (its warm-up compiles and captures every graph shape) and save what a later
-    start of the same model architecture, mode and environment can load (basal-serve --prepared auto)."""
-    ap = argparse.ArgumentParser(description="prepare the start-up of the CUDA graph engine for this GPU")
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--revision", default=None)
-    ap.add_argument("--mode", default="fast", choices=["fast", "fp8", "nvfp4"])
-    ap.add_argument("--dtype", default="bfloat16")
-    ap.add_argument("--attn", default="auto")
+    """basal-prepare: start the engine once as basal-serve starts it with the same flags (its warm-up compiles and
+    captures every graph shape) and save what a later start of the same model architecture, mode and environment can
+    load (basal-serve --prepared auto). Every option but --out / --into-model is basal-serve's, and the engine is built
+    by basal-serve's Server: the compiled code depends on the engine flags (--batches, --template-prefix,
+    --compile-scope, --merge, ...), so the prepared kernels are those of the configuration the server runs, its
+    defaults included (on Hopper: compact rows with the template prefix)."""
+    ap = argparse.ArgumentParser(description="prepare the start-up of the CUDA graph engine for this GPU",
+                                 epilog="Every other option is basal-serve's (basal-serve --help): give the model and "
+                                        "the engine flags the server will run with.")
     ap.add_argument("--out", default=None, help="directory to write (default: the user cache, ~/.cache/basal/prepared/"
                                                  "<key>, where basal-serve --prepared auto looks)")
     ap.add_argument("--into-model", dest="into_model", action="store_true",
                     help="write into the local model directory, as prepared/<key> (to ship with the model: basal-serve "
                          "--prepared auto finds it there, also in the model's Hugging Face repository)")
-    a = ap.parse_args(argv)
-    if a.into_model and (a.out or not Path(a.model).is_dir()):
+    a, rest = ap.parse_known_args(argv)
+    from .server import MODES, Server, add_engine_args, default_mode, parser, refuse_lean_flex
+    s = parser().parse_args(rest + ["--prepared", "off"])  # (this start compiles what a later one loads)
+    if a.into_model and (a.out or not Path(s.model).is_dir()):
         raise SystemExit("--into-model: give --model as a local model directory, without --out")
     if not torch.cuda.is_available():
         raise SystemExit("basal-prepare needs a CUDA GPU (the prepared kernels are for the GPU it runs on)")
-    from .engine import GraphBackend, resolve
+    refuse_lean_flex(s.lean, s.tree)  # as basal-serve's main, before default_mode
+    s.mode = s.mode or default_mode(s.model, s.revision)
+    kind, _, comp = MODES[s.mode]
+    if kind not in ("graph", "exit") or not comp:
+        raise SystemExit(f"basal-prepare: --mode {s.mode} compiles nothing to prepare (the CUDA graph engine's "
+                         "compiled modes: fast, fp8, nvfp4, ...)")
+    defaults = vars(add_engine_args(argparse.ArgumentParser()).parse_args([]))
+    keyed = ("model", "revision", "mode", "dtype", "attn", "prepared")  # (mode, dtype and attention are in the key)
+    flags = {k: v for k, v in sorted(vars(s).items()) if k in defaults and k not in keyed and v != defaults[k]}
     from .gdn_graph import is_gdn
-    md = resolve(a.model, a.revision)
-    fields = key_fields(md, a.mode, a.dtype, a.attn)
     t0 = time.time()
-    quant = {"fast": None, "fp8": "fp8", "nvfp4": "nvfp4"}[a.mode]
-    GraphBackend(md, a.dtype, quant, compile=True, attn=a.attn)  # compiles, autotunes and captures every shape
-    out = Path(a.out) if a.out else (Path(md) / "prepared" if a.into_model else cache_root()) / key(fields)
-    man = save(out, fields, fla=is_gdn(md))
+    if s.think == "off":  # checks the flags as basal-serve does, then compiles, autotunes and captures every shape
+        srv = Server(s)
+    else:  # its sidecar takes GPU memory before the graphs are sized, as in basal-serve
+        from .think import ThinkServer
+        srv = ThinkServer(s)
+    fields = key_fields(srv.md, s.mode, s.dtype, s.attn)  # the key basal-serve computes for these flags
+    out = Path(a.out) if a.out else (Path(srv.md) / "prepared" if a.into_model else cache_root()) / key(fields)
+    man = save(out, fields, fla=is_gdn(srv.md), flags=flags)
     print(json.dumps(dict(out=str(out), start_s=round(time.time() - t0, 1), **man), indent=1))
 
 

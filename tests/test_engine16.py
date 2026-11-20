@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from basal.engine import GraphBackend, causal_sdpa
-from tests.test_engine import separate, tiny
+from tests.test_engine import eager_shared, separate, tiny
 
 
 class Replay:
@@ -135,7 +135,7 @@ def test_plain_forward_builds_no_mask(monkeypatch):
     be._forward(torch.tensor([[1, 2, 3, 4]]))
     assert seen and all(s == (True, True) for s in seen)
     seen.clear()
-    be._eager_shared(GraphBackend._pack([[1, 2, 3], [1, 2, 4]]), [[5, 6], [5, 6]])
+    eager_shared(be, GraphBackend._pack([[1, 2, 3], [1, 2, 4]]), [[5, 6], [5, 6]])
     assert seen and all(s == (False, False) for s in seen)
 
 
@@ -553,8 +553,8 @@ def test_code_logits_in_fp32():
     be.model = be.model.to(torch.bfloat16)
     h = (torch.randn(3, be.model.config.hidden_size) * 4).to(torch.bfloat16)
     lids = [[10, 11], [12, 13, 14], [10, 11]]
-    W, _, _ = be._rows(lids)
-    assert W.dtype == torch.float32
+    (W, b), _, _ = be._rows(lids)
+    assert W.dtype == torch.float32 and b is None  # (the head has no bias)
     got = be._readout(h, lids)
     full = h.float() @ be.model.lm_head.weight.float().T
     for row, ids in zip(range(3), lids):
@@ -575,3 +575,20 @@ def test_many_long_branches_are_split():
     assert len(units) > 1
     assert all(len(pk[0]) - pk[2].index(1) <= 40 for pk, *_ in units if 1 in pk[2])
     check(be, [(toks, [[10, 11]] * 6)])
+
+
+def test_long_warm_up_runs_after_one_forward_is_set(monkeypatch):
+    """warm() sets one_forward from the memory its graphs left before it runs the long shapes, so they warm up the path a
+    request of their length takes (one forward, not chunks)."""
+    be = Stub(tiny())
+    seen = []
+    monkeypatch.setattr(Stub, "_one_forward_tokens", lambda self: 1000)
+    monkeypatch.setattr(Stub, "_capture_deferred", lambda self: None)
+    real = Stub.run_shared
+
+    def spy(self, groups, *a, **kw):
+        seen.append(self.one_forward)
+        return real(self, groups, *a, **kw)
+    monkeypatch.setattr(Stub, "run_shared", spy)
+    be.warm()
+    assert seen and all(n == 1000 for n in seen)

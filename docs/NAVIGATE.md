@@ -23,12 +23,13 @@ on these prompts. Check the quality on your own data.
    "label": "Passage", "list_title": "Passages", "top": 20}}}
 ```
 
-1. **Screening.** The candidates are numbered in a list (`Passage 7: <text>`, under a `[<group>]` line) and packed, in
-   their order, into requests of `chunk` candidates (default 50; a group stays in one request when it fits). Each
-   request's state is your state plus its list, and every candidate in it is one yes / no question, `{candidate}` in
-   the instructions naming it. A request reads its state once and judges its candidates side by side, which makes
-   their probabilities comparable; the paper found this gain levels off at about 50 candidates per request. All
-   requests go through the server's queue together, so they are batched.
+1. **Screening.** The candidates are numbered in a list (`Passage 7: <text>`, under a `[<group>]` line; the lines of a
+   text after its first are indented by two spaces, and a group name is put on one line, so neither can pass for an
+   entry) and packed, in their order, into requests of `chunk` candidates (default 50; a group stays in one request
+   when it fits). Each request's state is your state plus its list, and every candidate in it is one yes / no
+   question, `{candidate}` in the instructions naming it. A request reads its state once and judges its candidates
+   side by side, which makes their probabilities comparable; the paper found this gain levels off at about 50
+   candidates per request. All requests go through the server's queue together, so they are batched.
 2. **Final choice** (`top` >= 2, default 20): one choice question over the top candidates by P(yes), its options their
    names in the list. Its probabilities reorder them; the others keep their order. When one request held every
    candidate, the choice reads that request's state again: with `basal-serve --state-cache-gb N` the state is a cache
@@ -125,7 +126,9 @@ directly.
 
 - pages are files (or JSONL lines `{"id"?, "title"?, "text" | "markdown" | "html", "group"?}`); a page reads as its
   title and top headings; passages are paragraphs, list items and table rows (HTML: `p`, `li`, `tr`, `dt`, `dd`,
-  `pre`, `blockquote`) with their heading path; longer than `--max-chars` (2,000) they are split at sentence ends;
+  `pre`, `blockquote`) with their heading path; longer than `--max-chars` (2,000) they are split at sentence ends; a
+  page's id is its path in its input without the suffix (`guide/install`), with the input's folder in front when two
+  inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document;
 - `--split-long N` adds a section per top heading under pages with more than N passages;
 - `--group-dirs` makes folders (or JSONL `group`) topics above their pages;
 - `--clusters K [--max-children M]` groups the pages into K topics by k-means over TF-IDF vectors of their title and

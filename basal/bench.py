@@ -26,12 +26,15 @@ from pathlib import Path
 import torch
 
 from . import adapter as adapter_module
+from .cli import positive
 from .engine import (EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend, MLXBackend,
                      MPSBackend, OllamaBackend, SGLangBackend, VLLMBackend, resolve)
+from .jsonl import read_lines
 from .prompt import letter_ids, max_options, model_format, render
 from .server import MODES, adapter_refused, adapter_refused_kind, default_mode
 
 GGUF_KINDS = ("gguf", "ollama", "llamacpp")  # the engine serves GGUF weights: --model gives tokenizer and calibration
+MIN_ITEMS = 6  # the latency runs warm up on the first 5 items and time the ones after them
 
 
 def build(mode, md, vllm_model=None, gguf=None, ollama_model=None, ollama_url="http://127.0.0.1:11434",
@@ -113,7 +116,7 @@ def reset_memory():
 
 def memory_gb(be):
     """Peak allocated memory (CUDA, MLX, TPU); for MPS the memory held by the Metal driver at the end of the run; NaN
-    for backends without memory tracking (GGUF, Ollama, llama.cpp server, CPU)."""
+    for backends without memory tracking (GGUF, Ollama, llama.cpp server, CPU), written as null by --out."""
     if isinstance(be, MLXBackend):
         return be.mx.get_peak_memory() / 2**30
     if hasattr(be, "memory_gb"):  # TPU: the process-wide HBM peak
@@ -144,15 +147,60 @@ EXAMPLES = Path(__file__).resolve().parent / "examples"  # installed with the pa
 DEFAULT_QUESTIONS = [str(EXAMPLES / f) for f in ("questions.jsonl", "choice.jsonl", "noul.jsonl", "score.jsonl")]
 
 
-def load_questions(paths, n, seed=0):
-    """Simple-format items {"state", "question", "options", "gold"?} from one or more JSONL files (full-request lines
-    with "questions" are skipped)."""
+def numbered_questions(paths, n, seed=0):
+    """load_questions with the place of each item, for a message about it: ("file:line", item) pairs, the same items
+    in the same order."""
     if isinstance(paths, (str, Path)):
         paths = [paths]
-    qs = [json.loads(line) for p in paths for line in Path(p).read_text(encoding="utf-8").splitlines() if line.strip()]
-    qs = [q for q in qs if "options" in q]
-    random.Random(seed).shuffle(qs)
+    qs = []
+    for p in paths:
+        for i, line in enumerate(read_lines(p), 1):
+            if not line.strip():
+                continue
+            try:
+                q = json.loads(line)
+            except ValueError as e:
+                raise ValueError(f"{p}:{i}: not JSON ({e})") from None
+            if isinstance(q, (str, list)):  # a text or a list is no question: skipped, as it always was
+                continue
+            if not isinstance(q, dict):
+                raise ValueError(f"{p}:{i}: a line must be a JSON object, not {type(q).__name__}")
+            if "options" in q:
+                qs.append((f"{p}:{i}", q))
+    random.Random(seed).shuffle(qs)  # the permutation depends on the length only: the order of load_questions
     return qs[:n]
+
+
+def load_questions(paths, n, seed=0):
+    """Simple-format items {"state", "question", "options", "gold"?} from one or more JSONL files (full-request lines
+    with "questions" are skipped). A line that is not JSON, or JSON that is no object, is a ValueError naming its file
+    and line."""
+    return [q for _, q in numbered_questions(paths, n, seed)]
+
+
+def questions_or_exit(paths, n, located=False):
+    """load_questions (numbered_questions with located) for a command: its ValueError (file:line and what is wrong)
+    ends the command with that message, not a traceback."""
+    try:
+        return (numbered_questions if located else load_questions)(paths, n)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+
+
+def check_gold(located):
+    """basal-bench scores against gold, so a gold that is not an option index stops it (a wrong gold reads as option 0
+    and shows an accuracy of 0.9 or 1.0 in silence). located: numbered_questions. Only the bench calls this:
+    loadtest and ordercheck never read gold and take such a file as they always did."""
+    for where, q in located:
+        opts = q.get("options")
+        if "gold" not in q:
+            continue
+        if not isinstance(opts, list):
+            raise SystemExit(f"{where}: options must be a list, not {type(opts).__name__}")
+        g = q["gold"]
+        if not (isinstance(g, int) and not isinstance(g, bool) and 0 <= g < len(opts)):
+            raise SystemExit(f"{where}: gold {g!r} of {str(q.get('question', ''))[:40]!r} is not an option index "
+                             f"0..{len(opts) - 1}")
 
 
 def groups_for(tok, qs, fmt=1):
@@ -259,8 +307,8 @@ def main():
                          "tpu-fp32")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS,
                     help="JSONL file(s) with simple items (default: the bundled examples, 44 items)")
-    ap.add_argument("--n", type=int, default=500)
-    ap.add_argument("--lat-n", dest="lat_n", type=int, default=100)
+    ap.add_argument("--n", type=positive, default=500)
+    ap.add_argument("--lat-n", dest="lat_n", type=positive, default=100)
     ap.add_argument("--out", default=None, help="write results as JSON")
     ap.add_argument("--mlx-packed", dest="mlx_packed", action="store_true",
                     help="mlx modes: the packed forward of short Llama groups (basal-serve --mlx-packed)")
@@ -275,7 +323,12 @@ def main():
             raise SystemExit(adapter_refused(adapter.name, f"--modes {m}", why))
     md = resolve(a.model, metadata_only=all(MODES.get(m.split("@")[0], ("",))[0] in GGUF_KINDS for m in a.modes))
     vm = resolve(a.vllm_model) if a.vllm_model else None
-    qs = load_questions(a.questions, a.n)
+    located = questions_or_exit(a.questions, a.n, located=True)
+    check_gold(located)
+    qs = [q for _, q in located]
+    if len(qs) < MIN_ITEMS:  # before any engine is loaded
+        raise SystemExit(f"basal-bench: {len(qs)} simple items with options in --questions (--n {a.n}); at least "
+                         f"{MIN_ITEMS} are needed (5 warm up the latency runs)")
     fmt = model_format(md)
     ref, rows = None, []
     for mode in a.modes:
@@ -285,10 +338,14 @@ def main():
                    a.mlx_forward, adapter)
         load_s = time.time() - t0
         groups = groups_for(be.tok, qs, fmt)
+        if len(groups) < MIN_ITEMS:
+            raise SystemExit(f"basal-bench --modes {mode}: {len(groups)} of the {len(qs)} items fit this model's prompt "
+                             f"format (at most {max_options(fmt)} options); at least {MIN_ITEMS} are needed")
         dec, r = measure(be, groups, min(a.lat_n, len(groups) - 5))
         top = [max(range(len(d)), key=d.__getitem__) for d in dec]
+        mem = memory_gb(be)
         r = dict(mode=mode, reference_mode=a.modes[0], gpu=device_name(be), n=len(groups), load_s=round(load_s, 1),
-                 **r, mem_gb=memory_gb(be))
+                 **r, mem_gb=None if math.isnan(mem) else mem)  # null, not NaN (not JSON), when not measured
         if isinstance(getattr(be, "forward", None), str):  # MLX: which forward ran
             r["forward"] = be.forward
         if all("gold" in g[0] for g in groups):
@@ -305,10 +362,12 @@ def main():
     print(f"\n{'mode':<18}{'lat2 ms':>9}{'lat1 ms':>9}{'dec/s':>8}{'agree':>8}{'acc':>7}{'GB':>6}")
     for r in rows:
         print(f"{r['mode']:<18}{r['lat2_ms']:>9.1f}{r['lat1_ms']:>9.1f}{r['dec_s']:>8.1f}"
-              f"{r.get('agree', float('nan')):>8.3f}{r.get('acc', float('nan')):>7.3f}{r['mem_gb']:>6.1f}")
+              f"{r.get('agree', float('nan')):>8.3f}{r.get('acc', float('nan')):>7.3f}"
+              f"{float('nan') if r['mem_gb'] is None else r['mem_gb']:>6.1f}")
     if a.out:
-        Path(a.out).write_text(json.dumps(rows, indent=1), encoding="utf-8")
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(json.dumps(rows, indent=1, allow_nan=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())  # the status of --identity (python -m basal.bench, as the Makefile runs it)

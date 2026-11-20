@@ -71,6 +71,15 @@ def test_router_routes_by_state_and_reports():
         assert c.get("/v1/models").status_code == 200
 
 
+def test_router_health_answers_with_and_without_a_trailing_slash():
+    """A load balancer's probe of /health/ (or HEAD) gets the answer of GET /health, not a redirect, as basal-serve."""
+    rt = R.Router(["http://r0"], transport=replicas_transport(["http://r0"], {"http://r0"}))
+    with TestClient(R.app(rt, poll_s=0.05), follow_redirects=False) as c:
+        asyncio.run(rt.poll())
+        got = [(m, p, c.request(m, p).status_code) for m in ("GET", "HEAD") for p in ("/health", "/health/")]
+    assert all(s == 200 for _, _, s in got), got
+
+
 def test_router_without_ready_replicas_answers_503():
     rt = R.Router(["http://r0"], transport=replicas_transport(["http://r0"], set()))
     with TestClient(R.app(rt, poll_s=0.05)) as c:
@@ -419,6 +428,58 @@ def test_spawned_replicas_listen_on_localhost_unless_given_a_host(monkeypatch, a
         given = [a.split("=", 1)[1] if a.startswith("--host=") else argv[i + 1]
                  for i, a in enumerate(argv) if a == "--host" or a.startswith("--host=")]
         assert given == [host] and argv[-len(args):] == args
+
+
+@pytest.fixture(autouse=True)
+def _no_cuda_mask(monkeypatch):
+    """The tests that start replicas with --gpus 0,1 do not depend on the machine's own CUDA_VISIBLE_DEVICES (one GPU
+    of a GPU job would refuse the index 1)."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+
+def _spawned_masks(monkeypatch, mask, gpus, seen=None):
+    """The CUDA_VISIBLE_DEVICES of each replica R.spawn starts (appended to `seen`) under the user's mask."""
+    seen = [] if seen is None else seen
+
+    class Popen:
+        def __init__(self, argv, env=None, **_):
+            seen.append(env["CUDA_VISIBLE_DEVICES"])
+
+    monkeypatch.setattr(R.subprocess, "Popen", Popen)
+    if mask is not None:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    R.spawn(gpus, 9000, [])
+    return seen
+
+
+@pytest.mark.parametrize("mask, gpus, want", [
+    ("2,3", ["0", "1"], ["2", "3"]),  # --gpus indexes the GPUs the user left visible
+    ("0,2,3", ["1", "2"], ["2", "3"]),
+    ("GPU-aa, GPU-bb", ["1"], ["GPU-bb"]),  # a mask of UUIDs
+    ("2,3", [" 1", "0 "], ["3", "2"]),  # --gpus "1, 0"
+    ("2,3", ["1", "1"], ["3", "3"]),  # two replicas on one GPU, as asked
+    (None, ["0", "1"], ["0", "1"]),  # no mask: the ids as given
+    (None, ["GPU-abc"], ["GPU-abc"]),
+])
+def test_replicas_start_on_the_gpus_of_the_users_cuda_mask(monkeypatch, mask, gpus, want):
+    assert _spawned_masks(monkeypatch, mask, gpus) == want
+
+
+@pytest.mark.parametrize("mask, gpus", [
+    ("0,2,3", ["2", "3"]),  # 3 read as a physical id put both replicas on GPU 3
+    ("2,3", ["5"]),  # past the mask
+    ("2,3", ["GPU-abc"]),  # a UUID is not an index of the mask
+    ("2,3", ["-1"]),
+    ("2,3", ["\u00b9"]),  # a superscript one: str.isdigit, but no index
+    ("", ["0"]),  # set but empty: no GPU visible
+    ("2,3", ["0", ""]),  # --gpus 0,
+    (None, ["0", ""]),
+])
+def test_gpus_that_are_no_index_of_the_users_cuda_mask_are_refused(monkeypatch, mask, gpus):
+    seen = []
+    with pytest.raises(SystemExit, match="--gpus"):
+        _spawned_masks(monkeypatch, mask, gpus, seen)
+    assert seen == []  # refused before any replica started
 
 
 @posix
@@ -1014,6 +1075,30 @@ def test_key_headers_are_the_last_authorization_and_x_api_key():
            (b"content-type", b"text/plain")]
     assert R.key_headers(raw) == {"authorization": b"Bearer a", "x-api-key": b"k2"}
     assert R.key_headers([(b"content-type", b"application/json")]) == {}
+    # a value with surrounding whitespace ("Bearer " with no token) is no valid HTTP header to send on: the router
+    # answered 502 instead of the replica's 401
+    assert R.key_headers([(b"authorization", b"Bearer "), (b"x-api-key", b" k\t")]) == {"authorization": b"Bearer",
+                                                                                         "x-api-key": b"k"}
+
+
+def test_router_passes_client_errors_on_to_the_replica():
+    """A state with a lone surrogate and a body nested too deeply for the parser are the replica's client errors to
+    answer; the router failed on them with 500 (hashing the routing key, reading the state)."""
+    seen = []
+
+    def handler(req):
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        seen.append(len(req.content))
+        return httpx.Response(422, json={"error": "client error", "code": "INVALID_REQUEST"})
+    rt = R.Router(["http://r0"], transport=httpx.MockTransport(handler))
+    with TestClient(R.app(rt, poll_s=0.05)) as c:
+        asyncio.run(rt.poll())
+        deep = b'{"state": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+        for body in (b'{"state": "a \\ud800 b", "questions": {}}', deep):
+            r = c.post("/v1/systemone", content=body, headers={"content-type": "application/json"})
+            assert r.status_code == 422 and r.json()["code"] == "INVALID_REQUEST"
+    assert len(seen) == 2
 
 
 def test_router_passes_api_keys_on_to_replicas_with_api_keys(tmp_path):
@@ -1042,7 +1127,7 @@ def test_router_passes_api_keys_on_to_replicas_with_api_keys(tmp_path):
             name, value = next(iter(headers.items()))
             assert [h[name.lower()] for h in (seen["small"][-1], seen["big"][-1])] == [value, value]
         assert c.get("/v1/models").status_code == 401
-        assert c.get("/v1/models", headers={"X-API-Key": KEY}).json() == {"object": "list", "data": [{"id": "big"}]}
+        assert c.get("/v1/models", headers={"X-API-Key": KEY}).json() == {"object": "list", "data": [{"id": "small"}]}
     assert len(seen["llm"]) == 2 and not any({"authorization", "x-api-key"} & set(h) for h in seen["llm"])
     assert keys.usage()[0]["last_used"] is not None
 

@@ -32,16 +32,24 @@ benchmarking a GPU.
 - **Qwen3.5 models (Gated DeltaNet layers)**, such as basal-omni-pico: `fast` and `fast-nocompile` serve them since 2.4
   (2.3.2 refused them): the graph engine keeps each request state's recurrent state beside its keys and values and
   continues every question from it (one row per question and option order in the branch pass), with fla
-  (flash-linear-attention) for the Gated DeltaNet layers. Without `--mode` they run `fast` on Hopper (H100, the GPU
-  class the port was gated on) when fla is installed, `eager` elsewhere. `--state-cache-gb` (2.5) keeps a request's
+  (flash-linear-attention) for the Gated DeltaNet layers. Without `--mode` they run `fast` on sm90 and sm120 when
+  fla is importable, `eager` elsewhere (checked on the H100 and the
+  [RTX 5060 Ti](HARDWARE.md#basal-omni-pico-on-rtx-5060-ti-sm120-native-windows)). fla picks each kernel's launch
+  config by timing, and a different pick rounds differently: on the H100 80 GB and the RTX PRO 6000 Blackwell `fast` and
+  `eager` take configs recorded on that GPU instead (the ready line says `fla configs pinned`), so every start gives
+  the same answers. On another GPU the first start times them (`fla configs timed`) and keeps its picks in
+  `~/.cache/basal/fla/`; later starts take those (`fla configs kept`) and answer as the first start did, while a start
+  with another home directory, or after that file is deleted, times them again and can answer a little differently
+  (`BASAL_FLA_PIN=0`: fla's own timing at every start). `--state-cache-gb` (2.5) keeps a request's
   state as a full-state checkpoint: the attention layers' keys and values and each Gated DeltaNet layer's recurrent
   state and convolution tail after the state; the same state again runs only its questions. A state that begins with
   a whole cached one (a growing agent trace) continues it from there; one that differs inside the cached tokens runs
   again (a recurrent state cannot be cut there). Since 2.5 they also run with `--prefix-cache on` and `--batches
   compact` (opt-in; compact rows also with `--template-prefix on` and `--readout-layer on`), with answers as close to
   float32 as `--mode eager`'s; `--lean` and `--tree flex` change nothing for them. Not with them yet: `fp8` / `nvfp4`,
-  `fast-exit`, `mps` and `--long-lane` (each refused before loading). `--long-lane` runs for them with
-  `--long-lane-gdn on` (2.5, opt-in, off by default): its bf16 answers are a little further from float32 than
+  `fast-exit`, `mps` and `--long-lane on` (each refused before loading; the default `--long-lane auto` gives them no
+  long lane). The long lane runs for them with `--long-lane-gdn on` (2.5, opt-in, off by default): its bf16 answers
+  are a little further from float32 than
   `--mode eager`'s. basal-omni-pico on an H100,
   1,700 held-out decisions against eager float32: with five questions per state the same top answer on 99.39% (8,500
   readouts, 52 changed) against eager bf16's 99.51% (42); single questions 99.71%, two option orders 99.65%, both
@@ -82,15 +90,22 @@ benchmarking a GPU.
   minutes the first time, about half with a warm compile cache). A request with several branches (option orders,
   questions, `multi` labels) runs in two exact passes: the state once, keeping its keys and values, then all branches
   over them ([SOAM.md](SOAM.md#which-kernel-runs)).
-- **Prepared start-up** (2.5): `basal-prepare --model <model> [--mode fast|fp8|nvfp4]` starts the engine once on this GPU
-  and saves what it compiled (Inductor's kernels and autotuning results, and for Qwen3.5 models the configs fla's
-  kernels picked) under `~/.cache/basal/prepared/<key>` (or `--out`). `basal-serve --prepared auto` (the default) loads
-  such a directory before compiling when its key matches: the GPU, the torch / triton / fla / CUDA and basal versions
-  (a basal patch release that changes no compiled code keeps the key: 2.5.1 loads 2.5.0's directories), the model's
-  architecture (config.json; fine-tunes of one architecture share it), the mode, dtype and attention. A
-  model may ship its own under `prepared/<key>/`. Then the server compiles nothing it has not seen and picks the same
-  kernels in every start; CUDA graphs are still captured. `--prepared off` compiles as before; `--prepared <dir>`
-  loads that directory or refuses to start.
+- **Prepared start-up** (2.5): `basal-prepare --model <model> [basal-serve's engine flags]` starts the engine once on
+  this GPU as `basal-serve` starts it with those flags (its defaults included: on Hopper compact rows with the template
+  prefix; give the flags the server will run with, such as `--mode fp8`, `--batches compact` or `--compile-scope
+  layer`) and saves what it compiled (Inductor's kernels and autotuning results, and for Qwen3.5 models the configs
+  fla's kernels picked) under `~/.cache/basal/prepared/<key>` (or `--out`). `basal-serve --prepared auto` (the
+  default) loads such a directory before compiling when its key matches: the GPU, the torch / triton / fla / CUDA and
+  basal versions (a basal patch release that changes no compiled code keeps the key: 2.5.1 loads 2.5.0's directories),
+  the model's architecture (config.json; fine-tunes of one architecture share it), the mode, dtype and attention. The
+  other engine flags are not in the key: preparing again with other flags adds their kernels to the same directory
+  (one `inductor*.bin` per flag set, all loaded), and a start with flags it was not prepared with compiles what it
+  lacks. A model may ship its own under `prepared/<key>/`. Then the server compiles nothing it has not seen
+  and picks the same kernels in every start; CUDA graphs are still captured. `--prepared off` compiles as before;
+  `--prepared <dir>` loads that directory or refuses to start. Compiled kernels are code the compiler cache runs, so
+  the ones a Hugging Face repository ships load only for trusted publishers: `BASAL_PREPARED_TRUST` (comma-separated
+  owners, `*` for every one; default `Remek`). A local model directory, `--prepared <dir>` and what `basal-prepare`
+  wrote on this machine are trusted as they are.
 - **Batching**: concurrent requests are batched into the same forward passes and every request is answered as soon as
   its passes are read out. Under load the server waits up to `--batch-window-ms` (default 3) for as many requests as
   the previous batch had; an idle server answers at once. `--max-batch` and `--wait-ms` control batching further.
@@ -171,6 +186,22 @@ benchmarking a GPU.
   - `--scheduler on`: requests longer than `--long-tokens` (2,048) wait in a backlog and join engine calls in
     highest-response-ratio order, at most 8,192 of their tokens per call. It trades long-request latency (about +7% p50)
     for short-request latency; `--scheduler off` serves in arrival order.
+  - `--long-lane auto|on|off` (2.8: `auto` is the default): requests longer than `--long-tokens` run in a lane of their
+    own, one decoder layer at a time, and give the GPU to the batches of short requests between layers. With mixed
+    traffic a short request then no longer waits for a long document. On a GB10 (basal-2.0-4.5B, 32k-token states every
+    3 s and two short requests a second), short p50 was 23.4 s without the long lane and 0.33 s with it (measured by
+    Dariusz Koryto, @dkoryto). On an RTX PRO 6000 Blackwell (basal-omni-1.0-mini, `--mode fast`, 60k-token states
+    every 3 s, two short requests a second), short p50 was 3.9 s with `off` and 0.17 s with `auto`. The long requests
+    pay for it: their p50 went from 3.3 s to 21 s. The long lane reads one long state at a time, uncompiled and
+    yielding to the short batches (about 6 s each there against 3 s in the main lane), so a sustained stream of long
+    states above its pace queues up. Where long requests matter as much as short ones, `--long-lane off`.
+    `auto` gives a long request the long lane only while another request is in flight: a
+    request alone on the server, as every request of a sequential client, is answered by the main lane exactly as with
+    `off`. (The long lane's layered, uncompiled forward rounds differently in bf16 from the main lane's graphs, and
+    under load answers already depend on the batch.) `auto` has no long lane where `on` is refused (two-way models,
+    `--lanes`, Qwen3.5 without `--long-lane-gdn on`) and with `--deterministic`. If its engine call fails, its requests
+    and later long ones go to the main lane, and the error is logged once. `on`: every long request; `off`: the main
+    lane only, as before 2.8.
   - Answers are not bit-identical to engine v1.5.0's (other GEMM row counts); `--deterministic` stays reproducible on a
     given GPU.
 - **Kernels of the CUDA graph engine** (`fast`, `fast-nocompile`, `fp8`, `nvfp4`, `fast-exit`):
@@ -180,6 +211,8 @@ benchmarking a GPU.
   - `--merge auto|on|off` merges the q/k/v and gate/up projections into one GEMM each (`auto`: on for bf16 weights,
     off for FP8 checkpoints).
   - `--fp8-accum fast|full`: FP8 GEMM accumulation in the default mode (`--deterministic` always uses `full`).
+    `full` alone does not make answers independent of batching: under load they still depend on the batch.
+    `--deterministic` does, because it runs one request per forward.
   - Opt-in, off by default: `--compile-scope layer` (each decoder layer compiled instead of the whole model: about
     half the start-up on basal-2.0, single questions up to 2-3% slower on an RTX 4060 Ti, probabilities within bf16
     rounding; bf16 Llama models, plain rows; on an H100 basal-2.0-mini started in 47 s instead of 228 s, with the same
@@ -187,7 +220,9 @@ benchmarking a GPU.
     `--lean on|pass2` (one compiled layer function: faster start-up, slower
     under load), `--tree flex` (a FlexAttention mask for the branches of a request), `--readout-layer on`,
     `--state-cache-gb N` (a state cache across requests; 2.3.1: also for states that begin with a cached one, e.g.
-    agent traces, which then compute only their new tokens; 2.5: `--state-cache-bits 8` keeps ~1.7x as many
+    agent traces, which then compute only their new tokens; shared by all clients, so a client can tell from the
+    response time whether a state it guesses is cached: keep it off where clients must not learn about each other's
+    states; 2.5: `--state-cache-bits 8` keeps ~1.7x as many
     states per GB, answers close to the uncached ones; `--state-cache-lock on` removes a rare HTTP 500 under
     concurrent requests at ~8% of the throughput at 8 clients, see WHATS_NEW 2.5's known limits), `--prefix-cache`,
     `--long-lane`. Measurements:
@@ -200,11 +235,17 @@ benchmarking a GPU.
 - `--max-len N` sets the context length of the `vllm` and `sglang` modes (default 4096): `--max-len 32768` for long
   documents. The `fast` mode is not affected.
 - `--log-decisions file.jsonl` appends one line per request with the served probabilities (a propensity log, for later
-  use of production feedback).
+  use of production feedback): `ts`, `model`, `request_sha256`, `reviewed` (null, for your feedback) and per question
+  its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written
+  as null. `request_sha256` is the sha256 of the request's state and questions and, from 2.8, of its media (each
+  item's sha256) and `lang` when the request has them; a request without either keeps the key of earlier releases.
 - `--rank-max-candidates N` (default 10,000): the most candidates of `rank` questions in one request (HTTP 422 above);
   every 50 of them are one engine request through the queue all clients share. [NAVIGATE.md](NAVIGATE.md)
 - **Status codes and load (2.3.1)**: an invalid request answers HTTP 422, the GPU out of memory 503 (retry later or
-  elsewhere) and any other server error 500, all with `{"error": "..."}`. `GET /health` returns the requests in flight
+  elsewhere) and any other server error 500, all with `{"error": "..."}`. A request whose client disconnects before
+  its answer is cancelled (2.6): its work still waiting for the engine is dropped, and it answers 499, which nobody
+  reads (a batch already on the GPU finishes). Behind basal-router too (it cancels its own request to the replica, and
+  with it any escalation, blend and fallback call), and for an MCP tool call at `/mcp`. `GET /health` returns the requests in flight
   as `running` and `queued` (waiting for the engine); both 0 means idle, for a process manager that stops or restarts
   the server. Definitions: [API.md](API.md). `--error-format openai` answers errors as `{"error": {"message",
   "type", "code"}}` (same status codes).
@@ -228,8 +269,8 @@ benchmarking a GPU.
 
   `basal-fuse-adapter` rewrites the model's safetensors files with the decoder layers' weights merged as `--adapter`
   merges them at load (the same tensor names, dtypes and shards) and copies the other files, except the base model's
-  `CALIBRATION` files, NVFP4 activation scales and checksums, which do not hold for the merged weights. It reads one
-  weights file at a time.
+  `CALIBRATION` files, NVFP4 activation scales, evidence head, model card, manifest and checksums, which do not hold
+  for the merged weights (the same rule as `basal-finetune`'s merged model). It reads one weights file at a time.
 
   The merge is PEFT's `merge_and_unload` on every framework: `(B @ A) · scale` in float32, added to the weight in
   float32 and rounded once to the weight's dtype. The update is computed once on the CPU for every engine (the graph
@@ -261,14 +302,24 @@ benchmarking a GPU.
     few states.
   - **Bounded load:** a replica holding more than 1.25 times the mean in-flight requests passes new ones on along
     the ring (`--load-factor`).
+  - **`POST /v1/decisions`** (OpenAI's Decisions API) goes to a replica routed by its `input`, and its response comes
+    back as the replica gave it (the cascade, blend and fallback apply to `/v1/systemone` and `/v1/basal`).
   - **Requests without a state** go to the less loaded of two random replicas.
   - **Readiness:** a replica gets requests only while its `/health` answers 200.
+  - **Deadlines:** `--replica-timeout S` ends a call to a replica that has not answered in S seconds: the client gets
+    504, and a cascade level or a blend model that times out leaves the previous answers. Off by default (a large rank
+    request may need minutes); connecting to a replica is bounded by 10 s either way.
+  - **Body size:** `--max-body-mb` (256 MiB by default, as basal-serve's) answers 413 before the router reads a larger
+    body whole.
   - **API keys:** a client's key header goes on to the replicas, which check it with `--api-keys`
     ([API access](#api-access)).
   - **Replicas it starts** (`--gpus`) end with the router: each runs in its own process group, which the router
     ends when it stops (SIGTERM, SIGINT, SIGHUP, an error; SIGKILL after 30 s); on Linux a replica also gets
     SIGTERM when the router is killed. When every replica has exited, the router exits with status 1. They listen on
     127.0.0.1 only (the router reaches them there), unless the arguments after `--` give `--host`.
+  - **Your own `CUDA_VISIBLE_DEVICES`:** with it set, `--gpus` gives indexes of the GPUs it lists, as CUDA numbers
+    them: `CUDA_VISIBLE_DEVICES=2,3 basal-router --gpus 0,1` starts the replicas on GPUs 2 and 3. Anything else (an
+    index past the list, a GPU UUID) is refused; without it, `--gpus` takes the GPUs' own ids or UUIDs.
   - **One live page for all replicas** (`--ui on`, off by default): the router and every replica behind it on one page
     at the router's `/ui` ([Live web page](#live-web-page-25)).
 - **`GET /metrics`** (basal-serve and basal-router) is Prometheus text: engine version and model, requests waiting and
@@ -291,6 +342,11 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
   answer replaces the first one. Every answer says `"answered_by": "first"` or `"escalated"`, the response lists the
   escalated questions under `"cascade"`, and `/metrics` counts both (`basal_router_answers_total`). Questions without
   option probabilities (multi, tasks) are never escalated.
+- **`ask_if` with a cascade, a blend or the fallback:** the questions asked again go without their `ask_if` /
+  `depends_on`, and the router applies `ask_if` to the final answers: a question whose gate a replaced answer fails
+  is `null` (and in `usage.skipped`), one whose gate it now passes is asked of the first replica and goes through the
+  same levels. When that call fails (a replica down, a timeout), the request fails with its status and error: the
+  question was not answered, and `null` would say that its condition failed.
 - **Several levels:** repeat the pair, one `--escalate-below` per `--escalate`, in order (without any, 0.8 for each).
   The first replica is level 1 and the k-th `--escalate` is level k + 1. A question goes on from level k to level
   k + 1 only while its top probability at level k is under the k-th `--escalate-below`; the last level's answer stands.
@@ -416,8 +472,17 @@ basal-serve exports:
 - `basal_build_info{version,model,mode,layout}` (always 1);
 - `basal_requests_waiting` and `basal_requests_running` (the `queued` and `running` of `/health`), also as
   `vllm:num_requests_waiting` / `vllm:num_requests_running`, which routers such as llm-d read;
+- with a long lane (2.8): `basal_lane_requests_waiting{lane="main"|"long"}` and
+  `basal_lane_requests_running{lane=...}`, the same requests by lane (`/health`'s `long`; main + long = the totals
+  above). They are families of their own, so a sum over `basal_requests_waiting` stays the total;
 - `basal_requests_total`, `basal_requests_failed_total` and `basal_request_seconds_total` (requests to
-  `/v1/systemone` and `/v1/basal`);
+  `/v1/systemone` and `/v1/basal`), and `basal_request_errors_total{code=...}`, the failed ones by error code
+  (`INVALID_REQUEST`: the client's request; `OVERLOADED`, `TIMEOUT`: the load; `OUT_OF_MEMORY`, `INTERNAL_ERROR`: the
+  server);
+- where that time goes: `basal_queue_wait_seconds_total` (requests waiting for their first engine call),
+  `basal_engine_seconds_total` and `basal_engine_calls_total` (engine calls of the main lane), and as gauges
+  `basal_engine_call_running_seconds` (the oldest engine call running now; `--stall-s` makes `/health` answer 503
+  above it) and `basal_queue_oldest_seconds` (the oldest request waiting now);
 - with `--state-cache-gb` or `--prefix-cache on`: `basal_state_cache_bytes`, `_budget_bytes`, `_entries`,
   `_hits_total`, `_misses_total`, `_prefix_hits_total` and `_evictions_total` (all `basal_state_cache_...`). They
   count cache lookups, not client requests.
@@ -456,9 +521,11 @@ basal-serve --model Remek/basal-omni-1.0-mini --mode fast --ui on   # then open 
 
 `--ui full` also shows the requests themselves: a click on a row of the recent requests opens the request as it was
 sent and its answer (or the error). The server keeps references to the last 200 requests' bodies (images included) and
-answers in memory, with no copy and nothing on disk, and serialises one only when the page asks for it
-(`GET /ui/request/<id>`). That text is visible to whoever can open the page: on a shared host use `--api-keys`. `--ui on`
-never keeps a request's text.
+answers in memory, at most 256 MiB of them as sent (the oldest go first; the newest is always kept), with no copy and
+nothing on disk, and serialises one only when the page asks for it
+(`GET /ui/request/<id>`). That text is visible to whoever can open the page: on a shared host use `--api-keys`, with
+which a kept request opens only for the key that sent it or an admin key (`"admin": true`; another client's key gets
+403). `--ui on` never keeps a request's text.
 
 **Open one page at a time.** What the page costs a request: one append of its metadata to a ring in memory (0.3 µs on an
 Apple M4 Pro's CPU, 0.7 µs on the H100 host's). The rest (totals, percentiles, rates, the configuration view) is computed when a page reads
@@ -528,9 +595,14 @@ digests (never plaintext secrets):
 {"keys": [{"name": "laptop", "sha256": "<64-character lowercase SHA-256 hex digest>", "admin": false}]}
 ```
 
-Send the secret as `Authorization: Bearer <secret>` or `X-API-Key: <secret>`. `GET /health` remains open.
+Send the secret as `Authorization: Bearer <secret>` or `X-API-Key: <secret>` (when both are sent, a valid one is
+accepted even if the other is stale). `GET /health` remains open, and so do `HEAD /health` and the path with a
+trailing slash `/health/`, for the probe of a load balancer; every other method and path needs a key.
 `GET /v1/keys` requires an admin key and reports each key's in-memory `last_used` time. File changes take effect
-without restarting the server. MCP at `/mcp` uses the same authentication.
+without restarting the server. MCP at `/mcp` uses the same authentication. `basal-run`, `basal-loadtest` and
+`basal-calibrate --url` send a key given with `--api-key KEY` or in `BASAL_API_KEY` (the variable keeps it out of the
+process list), and stop with a message when the server refuses it (HTTP 401); `basal-navigate search` and `basal-mcp`
+take `--api-key`.
 
 `--cors-origins` accepts a comma-separated list of browser origins, for example
 `--cors-origins https://app.example,https://admin.example`. CORS is disabled by default; use `*` to allow all origins.
@@ -544,11 +616,23 @@ basal-serve --model Remek/basal-2.0-mini --api-keys ./api-keys.json --cors-origi
 Without `--api-keys` there is no authentication and `GET /v1/keys` is not served: bind `--host 127.0.0.1` or put a
 gateway in front.
 
+A server bound to a loopback host (`--host 127.0.0.1`, `localhost`, `::1`) without `--api-keys` answers only requests
+whose `Host` names a loopback host and that no other site's web page sent (an `Origin` other than a loopback page or
+one of `--cors-origins`); others answer 403 before they are read. A web page you open cannot then reach the server
+through DNS rebinding (its own name made to point at 127.0.0.1), nor read `/ui/request/<id>`. GET and HEAD of `/health`
+and `/health/` stay open, as with `--api-keys` (a load balancer or a proxy probes with a host of its own). A local
+reverse proxy that passes the public `Host` on needs `--allowed-hosts basal.example` (a comma-separated list; `*` turns
+the check off). A server bound to the network (`--host 0.0.0.0`, the default) or with `--api-keys` is not checked
+unless `--allowed-hosts` is given. basal-router, bound to 127.0.0.1 by default, checks the same way.
+
 basal-router passes a client's `Authorization` / `X-API-Key` header on, as it came, to every replica the request
 reaches (`--replicas`, `--escalate`, `--blend`, `--route`; never to the `--fallback` LLM, which gets
 `BASAL_FALLBACK_API_KEY` if set). Give every replica the same `--api-keys` file (with `--gpus`, after `--`). The router
 checks no key itself: its `GET /health` and `/metrics` stay open (replica URLs and counters, no answers), and the key
 goes to the replicas over plain HTTP unless their URLs are HTTPS, so keep them on loopback or a private network.
+The router also passes the request's `X-Request-Id` (the client's, or a `req_<hex>` it makes) to every replica the
+request reaches and answers with it as `x-request-id`, so one request has one id in the client's and the replicas'
+logs.
 
 ## Inference on a JSONL file
 
@@ -574,9 +658,30 @@ Each input line is either a **simple item** or a **full request** (the formats c
 ```
 
 Simple items are sent with placeholder keys and `"option_keys": "hide"`, so the model sees exactly the option texts.
+A full request is sent with all its fields (`media`, `facts`, `lang`, `think`, ...), except the line's own `id`, `gold`,
+`group`, `family` and fields whose name starts with `_`.
 Each output line contains `id`, the full `answers` (probabilities, confidence) and the server `latency_ms`; simple items
-also get `prediction` (index of the chosen option), `option`, `confidence` and, when `gold` is given, `correct`. At the
-end `basal-run` prints a summary (items per second, median latency and accuracy if gold labels are present).
+also get `prediction` (index of the chosen option), `option`, `confidence` and, when `gold` is given, `correct`. A line
+that is not valid (not JSON, a simple item without options) or whose request fails gets `error`, and the run goes on.
+Answers are written as they arrive, in input order, to `<output>.part`, which becomes `<output>` at the end (an
+interrupted run keeps its answers so far there). An existing `--output` file is replaced when the run ends (an
+interrupted run leaves it as it was); `--output` cannot be the `--input` file. At the end `basal-run` prints a summary
+(items per second, median latency and accuracy if gold labels are present).
+
+An interrupted run is resumed by running the same command again (2.8): `basal-run` keeps the answers in
+`<output>.part` and sends only the lines after them, so a run of tens of hours loses no more than the lines in flight
+when it stopped. A line cut short by the interruption, and errors written after the last answer (a server that went
+away), are sent again; an error between answers stays. `<output>.part.json` records the run: the `--input` file's
+size and sha256, the options that make the requests (`--preset`, `--lang`, `--early-exit`) and the server's
+`GET /v1/models` (its model, mode and calibration). A `.part` of another input, other options or another server is
+refused, as is one without that record (from basal-run 2.7 or earlier): `--restart` replaces it. `--concurrency` may
+differ.
+
+A server that stops answering stops the run (2.8). After `--stop-after` (16) lines in a row that it did not answer (a
+connection error, or HTTP 502, 503 or 504), `basal-run` exits with the reason. Before, it failed every line after
+them, in seconds, and ended as if done. Those lines are not written, so `<output>.part` ends with the last answer,
+and the same command, run once the server is back, goes on from there. Fewer such lines between answers are error
+lines, as before; `--stop-after 0` never stops.
 Ready-to-run examples (Polish and English) in `basal/examples/` of the repository, also installed with the package
 (`$EX` above):
 
@@ -656,9 +761,13 @@ b.route(ticket)  # {"route": "billing" | ... | "human", "complexity": "moderate"
 **Policies.** `strict` and `permissive` (`presets.POLICIES`) map each hazard to an action: `jailbreak`, `policy_break`
 and `harmful` block, `self_harm` is `support` (show help, do not just refuse), `medical` is a review under `strict` and
 allowed under `permissive`. `severity` blocks from level 2 (`strict`) or 3 (`permissive`), and sends level 1 or 2 to
-review. The precedence is fixed: **support > block > review > pass**, over all checks. A missing answer (a skipped
-question) is a review, never a pass. A policy is a plain dict (`act_at`, `review_at`, `severity`, `hazards`): pass your own
-to `guard(answers, policy)`.
+review. The precedence is fixed: **support > block > review > pass**, over all checks. Every question of the battery
+must be answered: a missing or null answer, and a malformed one (a yes/no probability that is not a finite number in
+[0, 1], a severity without its level probabilities, with `max_error` an answer without a true / false `abstain`), is a
+review, never a pass. The battery is the built-in one of the answers (`guard_output` when they hold `policy_break`,
+else `guard_input`); a battery of your own, or an intentional part of one, is named with
+`guard(answers, policy, expect=["harmful", "spam"])` (TypeScript: the fourth argument). A policy is a plain dict
+(`act_at`, `review_at`, `severity`, `hazards`): pass your own to `guard(answers, policy)`.
 
 **Where the thresholds come from.** Two modes:
 
