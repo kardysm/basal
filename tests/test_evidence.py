@@ -46,7 +46,7 @@ class StubEvidence:
     def __init__(self):
         self.calls = []
 
-    def spans(self, state, question, options, lang, limit=None):
+    def spans(self, state, question, options, lang, limit=None, **settings):
         self.calls.append((state, limit))
         i = state.index("trzy miesiące")
         return [dict(text="trzy miesiące", start=i, end=i + 13, probability=0.9)]
@@ -71,3 +71,69 @@ def test_evidence_refused_without_a_head():
     body = {"state": STATE, "questions": {"q": {"type": "noul", "instructions": "Czy?", "evidence": True}}}
     with pytest.raises(ValueError, match="evidence is not available"):
         asyncio.run(srv._run(body))
+
+
+@pytest.mark.parametrize("layout", ["canonical", "header"])
+def test_evidence_anchors_repeated_state_inside_declared_layout(layout):
+    from basal.evidence import state_prompt
+    from basal.prompt import render
+    class Tok:
+        all_special_tokens = []
+        def apply_chat_template(self, messages, **kwargs):
+            return "template header\nInvoice\n" + messages[1]["content"] + "\nend"
+    tok = Tok()
+    args = (tok, "Invoice", "Which?", ["first", "second"], "en", 2, layout, ["Invoice", "Which?"])
+    prompt, shown, pos = state_prompt(*args)
+    assert prompt == render(*args) and prompt[pos:pos + len(shown)] == "Invoice"
+    assert pos == prompt.index("State:\nInvoice") + len("State:\n")
+
+
+def test_evidence_waits_for_the_engine_and_matches_the_serial_result(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+    from types import SimpleNamespace
+    from basal.evidence import Evidence
+
+    class Tokenizer:
+        all_special_tokens = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            return messages[1]["content"]
+
+        def __call__(self, text, **kwargs):
+            return {"offset_mapping": char_rel(text), "input_ids": [ord(c) for c in text]}
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1))
+            self.entered = Event()
+
+        def model(self, input_ids, **kwargs):
+            self.entered.set()
+            return SimpleNamespace(last_hidden_state=input_ids.float().unsqueeze(-1))
+
+    class Shared:
+        def __init__(self):
+            self.lock, self.requested = Lock(), Event()
+
+        def __enter__(self):
+            self.requested.set()
+            self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    model, shared = Model(), Shared()
+    evidence = Evidence(tmp_path, model, Tokenizer(), 2, shared)
+    evidence.head = lambda h, q: (h[:, 0].log_softmax(0), h[:, 0].log_softmax(0))
+    args = ("Invoice", "Which?", ["one", "two"], "en")
+    expected = evidence.spans(*args)
+    shared.requested.clear()
+    model.entered.clear()
+    with ThreadPoolExecutor(1) as pool:
+        with shared.lock:
+            future = pool.submit(evidence.spans, *args)
+            assert shared.requested.wait(2)
+            assert not model.entered.is_set()
+        assert future.result(timeout=2) == expected

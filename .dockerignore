@@ -1,0 +1,5 @@
+# The candidate image job stages these two archives in the checkout.
+*
+!.candidate-source/
+!.candidate-source/basal-engine.tar.gz
+!.candidate-source/basal-sdk.tar.gz

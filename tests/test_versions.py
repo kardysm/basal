@@ -1,21 +1,109 @@
-"""One version everywhere: the package, the Claude Code plugin and the TypeScript client are released together, so a
-release that bumps basal/__init__.py and pyproject.toml must bump the others too (they lagged at 2.5.0 in 2.5.3)."""
+"""One version everywhere: the package, the Python client (basal-sdk), the Claude Code plugin and the TypeScript client
+are released together, so a release that bumps basal/__init__.py and pyproject.toml must bump the others too (they
+lagged at 2.5.0 in 2.5.3). basal-engine requires basal-sdk at exactly its own version, and in this tree nothing else
+checks that pin: uv takes the workspace member clients/python whatever its version, while an install from PyPI would
+look for basal-sdk of the pinned one."""
 import json
 import re
 from pathlib import Path
 
+import basal_sdk
 from basal import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_every_manifest_has_the_package_version():
-    pyproject = re.search(r'^version = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)[1]
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject = re.search(r'^version = "([^"]+)"$', text, re.M)[1]
+    pin = re.findall(r'^  "basal-sdk==([^"]+)",$', text, re.M)
+    sdk = re.search(r'^version = "([^"]+)"', (ROOT / "clients" / "python" / "pyproject.toml").read_text(encoding="utf-8"),
+                    re.M)[1]
+    uvlock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    locked = dict(re.findall(r'^name = "(basal-engine|basal-sdk)"\nversion = "([^"]+)"$', uvlock, re.M))
     plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
     ts = ROOT / "clients" / "typescript"
     package = json.loads((ts / "package.json").read_text(encoding="utf-8"))["version"]
     lock = json.loads((ts / "package-lock.json").read_text(encoding="utf-8"))
-    found = {"pyproject.toml": pyproject, ".claude-plugin/plugin.json": plugin, "clients/typescript/package.json": package,
+    found = {"pyproject.toml": pyproject, "pyproject.toml (basal-sdk==)": pin[0] if len(pin) == 1 else pin,
+             "clients/python/pyproject.toml": sdk, "clients/python/basal_sdk/__init__.py": basal_sdk.__version__,
+             "uv.lock (basal-engine)": locked.get("basal-engine"), "uv.lock (basal-sdk)": locked.get("basal-sdk"),
+             ".claude-plugin/plugin.json": plugin, "clients/typescript/package.json": package,
              "clients/typescript/package-lock.json": lock["version"],
              "clients/typescript/package-lock.json (packages)": lock["packages"][""]["version"]}
     assert {k: v for k, v in found.items() if v != __version__} == {}, f"basal {__version__}"
+
+
+def released_name(version, name):
+    """The distribution name of a release's own archive: basal up to 2.x, pyproject.toml's (basal-engine) from 3.0.0.
+    A requirement must give the name the archive has (uv and pip refuse another)."""
+    return "basal" if int(version.split(".")[0]) < 3 else name
+
+
+def test_the_container_image_installs_this_release():
+    """The Dockerfile installs this release from its archive, under that archive's own name, with the image's extras:
+    the release script moves the tag with the install lines of the docs, and at 3.0.0 the name with it."""
+    name = re.search(r'^name = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)[1]
+    assert name == "basal-engine"
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    url = r"https://github\.com/rkinas/basal/archive/refs/tags/v([^\"/]+)\.tar\.gz"
+    assert re.findall(rf'^ARG BASAL="([\w.-]+)\[([\w,]+)\] @ {url}"$', docker, re.M) == [
+        (released_name(__version__, name), "fp8,media", __version__)]
+
+
+def test_the_container_image_installs_this_release_s_client_from_its_archive():
+    """From 3.0.0 basal-engine requires basal-sdk at its own version: the image installs it from the same archive
+    (clients/python) in the same uv pip install, not from PyPI, so a release's image never waits for the upload of
+    basal-sdk (an archive install ignores the workspace's sources). Up to 2.x there is no basal-sdk: the ARG is
+    empty. The release script moves it with the tag."""
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    sdk = ("" if int(__version__.split(".")[0]) < 3 else "basal-sdk @ https://github.com/rkinas/basal/archive/refs/"
+           f"tags/v{__version__}.tar.gz#subdirectory=clients/python")
+    assert re.findall(r'^ARG BASAL_SDK="([^"]*)"$', docker, re.M) == [sdk]
+    assert '${BASAL_SDK:+"$BASAL_SDK"} "$BASAL"' in docker  # (installed together; nothing when empty)
+
+
+def test_a_release_s_archive_is_named_as_it_was_built():
+    assert released_name("2.8.0", "basal-engine") == "basal" and released_name("3.0.0", "basal-engine") == "basal-engine"
+    assert released_name("3.1.2", "basal-engine") == "basal-engine"
+
+
+def test_the_container_image_s_flags_are_this_release_s():
+    """Every flag of the Dockerfile's ENTRYPOINT and CMD is one this tree's basal-serve takes, with a value it accepts.
+    On the release commit the image installs this tree's version (test above), so a flag the parser refuses would make
+    every start of the release's image fail ("unrecognized arguments"). In 3.0 the ENTRYPOINT gained --stall-exit
+    while the ARG still installed 2.8.0, which has no such flag."""
+    import contextlib
+    import io
+
+    import pytest
+
+    from basal.server import parser
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    entry = json.loads(re.search(r"^ENTRYPOINT (\[.*\])$", docker, re.M)[1])
+    cmd = json.loads(re.search(r"^CMD (\[.*\])$", docker, re.M)[1])
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert entry[0] == "basal-serve" and re.search(r'^basal-serve = "basal\.server:main"$', pyproject, re.M)
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            a = parser().parse_args(entry[1:] + cmd)  # (basal.server.main parses its arguments with this parser)
+    except SystemExit:
+        pytest.fail(f"basal-serve refuses the image's arguments {entry[1:] + cmd}: {err.getvalue().strip()}")
+    assert (a.host, a.port, a.prepared, a.stall_exit) == ("0.0.0.0", 8000, "auto", "on")
+
+
+def test_the_docs_pull_the_image_the_release_workflow_pushes():
+    """From 3.0.0 the release workflow pushes ghcr.io/rkinas/basal-serve:<version>, so INSTALL.md pulls that tag and no
+    doc or fragment says that no image is published (INSTALL.md and a 3.0 fragment did, while README, UPGRADING and
+    another fragment named the image). Before 3.0.0 the docs pull 3.0.0, the first published image; on a release
+    commit they pull its own (the release script moves the tag)."""
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert re.search(r"^ +IMAGE: ghcr\.io/rkinas/basal-serve$", workflow, re.M)
+    docs = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")), *sorted((ROOT / "docs" / "changes").glob("*.md"))]
+    said = [p.name for p in docs if p.name != "WHATS_NEW.md" and "No image is published" in p.read_text(encoding="utf-8")]
+    assert said == []
+    install = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
+    want = __version__ if int(__version__.split(".")[0]) >= 3 else "3.0.0"
+    assert set(re.findall(r"ghcr\.io/rkinas/basal-serve:([0-9][\w.]*)", install)) == {want}
+    assert f"docker pull ghcr.io/rkinas/basal-serve:{want}\n" in install

@@ -681,3 +681,18 @@ def test_config_probes_stay_silent_without_a_config(tmp_path, capsys, probe, def
     """A model directory with no config.json (a GGUF folder) is not an error: the default, no warning."""
     assert getattr(server_module, probe)(str(tmp_path)) == default
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("invalid", ["0", "-2"])
+def test_explicit_batch_must_admit_work(invalid):
+    from basal.server import parser
+    with pytest.raises(SystemExit):
+        parser().parse_args(["--max-batch", invalid])
+
+
+def test_independent_graph_backend_launch_locks():
+    from basal.engine import GraphBackend
+    a, b = GraphBackend.__new__(GraphBackend), GraphBackend.__new__(GraphBackend)
+    a._init_packing("cpu")
+    b._init_packing("cpu")
+    assert a._launch is not b._launch

@@ -211,23 +211,36 @@ def ref_masks_g(m, n):
             "sliding_attention": (causal & (i[:, None] - i[None] < m.config.sliding_window))[None, None]}
 
 
-def test_graph_two_way_needs_math_in_global_layers():
+def test_graph_two_way_needs_math_or_flex_in_global_layers():
+    """Two-way rows take a mask in the global layers: the math kernel's, or flex's block mask (test_prefix_graph);
+    the causal-only kernels are refused."""
     from test_gemma4_graph import tiny as gtiny
     from basal.gemma4_graph import Gemma4Graph
-    gg = Gemma4Graph(gtiny("e4b", torch.float32), kernels={"sliding_attention": "math", "full_attention": "flex"})
+    gg = Gemma4Graph(gtiny("e4b", torch.float32))
+    gg.kernels = {"sliding_attention": "math", "full_attention": "fa3"}
     ids = torch.tensor([[1, 2, 3, 4]])
-    with pytest.raises(ValueError, match="math kernel in the global layers"):
+    with pytest.raises(ValueError, match="math or flex kernel in the global layers"):
         gg.forward(ids, ro=torch.tensor([[3]]), compiled=False, twl=torch.tensor([3]))
 
 
 def test_graph_two_way_refusals(tmp_path):
     from basal.engine import graph_two_way_refused
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    assert "Gemma 4 and Llama models only" in graph_two_way_refused(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "mistral", "sliding_window": 4096}))
+    assert "Gemma 4 and Llama models only" in graph_two_way_refused(tmp_path, llama_graph="on")
+    # a Llama model (basal-3.0, Bielik): in the LlamaGraph forward only (--llama-graph on, 3.0.1)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
-    assert "Gemma 4" in graph_two_way_refused(tmp_path)
+    assert "--llama-graph on" in graph_two_way_refused(tmp_path)
+    assert graph_two_way_refused(tmp_path, llama_graph="on") is None
+    assert "--state-cache-gb, --prefix-cache on" in graph_two_way_refused(tmp_path, state_cache_gb=1, prefix=True,
+                                                                          llama_graph="on")
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4_text"}))
     assert graph_two_way_refused(tmp_path) is None
     assert "--state-cache-gb, --batches compact" in graph_two_way_refused(tmp_path, state_cache_gb=1,
                                                                             batches="compact")
+    assert "--global-attn triton" in graph_two_way_refused(tmp_path, global_attn="triton")
+    assert graph_two_way_refused(tmp_path, global_attn="flex") is None
 
 
 def padded_masks(m, valid):

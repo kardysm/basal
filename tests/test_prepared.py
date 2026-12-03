@@ -208,10 +208,14 @@ def test_key_of_a_shipped_directory(tmp_path, monkeypatch):
         prepared.key_fields(g, "fast", env=dict(ENV, fla="0.5.3")))
 
 
-def test_patch_release_keeps_the_key():
-    """The basal version in the key is the compiled-code version: 2.5.1 changes no compiled code, so it keys as 2.5.0
-    and loads the directories shipped for 2.5.0."""
-    assert prepared.environment()["basal"] == prepared.PREPARED_ENGINE == "2.8.0"
+def test_patch_release_keeps_the_key(monkeypatch):
+    """Changing only the package patch version preserves the compiled-artifact key."""
+    import basal
+
+    before = prepared.environment()["basal"]
+    major, minor, patch = map(int, basal.__version__.split("."))
+    monkeypatch.setattr(basal, "__version__", f"{major}.{minor}.{patch + 1}")
+    assert prepared.environment()["basal"] == before == prepared.PREPARED_ENGINE
 
 
 def test_compiled_code_version_follows_the_release():
@@ -405,10 +409,11 @@ def _restore_recheck(monkeypatch):
 
 def test_under_moves_a_foreign_path_into_the_own_cache(tmp_path):
     own = str(tmp_path / "own")
-    assert prepared._under("/tmp/basal-prepare/.cache/basal/torchinductor/ab/cab.py", own) == f"{own}/ab/cab.py"
+    moved = os.path.join(own, "ab", "cab.py")  # the platform's separator (backslashes on Windows), as torch's own
+    assert prepared._under("/tmp/basal-prepare/.cache/basal/torchinductor/ab/cab.py", own) == moved
     assert prepared._under(f"{own}/ab/cab.py", own) == f"{own}/ab/cab.py"  # already its own: as it is
     assert prepared._under(None, own) is None and prepared._under("", own) == ""
-    assert prepared._under(f"{own}-other/ab/x.best_config", own) == f"{own}/ab/x.best_config"  # a sibling is foreign
+    assert prepared._under(f"{own}-other/ab/x.best_config", own) == os.path.join(own, "ab", "x.best_config")  # foreign
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes into a read-only directory")

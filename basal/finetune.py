@@ -1,6 +1,6 @@
 """Adapt a basal model to your own labelled decisions with LoRA (2.5), then calibrate it with basal-calibrate.
 
-  pip install "basal[finetune]"
+  pip install "basal-engine[finetune]"
   basal-finetune labelled.jsonl --model Remek/basal-omni-pico --out my-pico    # trains, merges, writes my-pico/
   basal-calibrate my-pico/heldout.jsonl --model my-pico --mode eager --out my-pico/CALIBRATION.json
   basal-serve --model my-pico --mode eager
@@ -186,16 +186,23 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="write into a directory that is not empty")
     a = ap.parse_args(argv)
 
+    out = Path(a.out).resolve()
+    meta = resolve(a.model, metadata_only=True)
+    why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on")
+    if why:
+        raise SystemExit(why)
+    src = Path(resolve(a.model)).resolve()
+    if out == src or out in src.parents or src in out.parents:
+        raise SystemExit("--out and the input checkpoint must not overlap")
+    if out.exists() and any(out.iterdir()) and not a.force:
+        raise SystemExit(f"--out {out}: not empty (--force writes into it)")
+
     try:
         from peft import LoraConfig, get_peft_model
     except ImportError:
-        raise SystemExit('basal-finetune needs peft: pip install "basal[finetune]"') from None
+        raise SystemExit('basal-finetune needs peft: pip install "basal-engine[finetune]"') from None
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    out = Path(a.out)
-    if out.exists() and any(out.iterdir()) and not a.force:
-        raise SystemExit(f"--out {out}: not empty (--force writes into it)")
-    src = resolve(a.model)
     if not (src / "basal.json").exists():
         raise SystemExit(f"{a.model} has no basal.json: use a basal model, or attach a chat model first "
                          "(basal-attach, docs/SERVING.md)")

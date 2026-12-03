@@ -68,8 +68,9 @@ def ui_router(ready=None, ui=None, asked=None, **kw):
 def test_off_adds_no_route_and_leaves_choose_alone():
     rt = R.Router(NAMES, transport=fleet(set(NAMES), {}))
     a = R.app(rt, poll_s=3600)
-    assert [r.path for r in a.routes] == ["/v1/systemone", "/v1/basal", "/v1/decisions", "/health", "/health/",
-                                         "/v1/models", "/metrics"]
+    assert [r.path for r in a.routes] == ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/chat/completions",
+                                         "/health", "/health/",
+                                         "/v1/models", "/v1/capabilities", "/capabilities", "/metrics"]
     assert rt.choose.__func__ is R.Router.choose                                    # not wrapped
     with TestClient(a) as c:
         asyncio.run(rt.poll())
@@ -93,8 +94,9 @@ def test_main_without_ui_imports_nothing_of_it():
     out = subprocess.run([sys.executable, "-c", MAIN_OFF], capture_output=True, text=True, timeout=120,
                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     r = json.loads(out.stdout.strip().splitlines()[-1])
-    assert r == {"routes": ["/v1/systemone", "/v1/basal", "/v1/decisions", "/health", "/health/", "/v1/models",
-                            "/metrics"], "ui": False,
+    assert r == {"routes": ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/chat/completions", "/health",
+                            "/health/", "/v1/models",
+                            "/v1/capabilities", "/capabilities", "/metrics"], "ui": False,
                  "ui_mod": False}
 
 
@@ -129,6 +131,20 @@ def test_page_and_state_show_every_replica():
         # the key goes on to the replicas, as for requests: the third one opens up
         d2 = c.get("/ui/state", headers={"Authorization": f"Bearer {KEY}"}).json()
         assert [x["ui"] for x in d2["replicas"]] == ["on", "off", "on"]
+
+
+def test_now_is_on_the_clock_of_the_rows(monkeypatch):
+    """As basal-serve's page: "now" and the rows' times come from one clock, so a wall clock that runs behind
+    perf_counter (Windows: by up to a timer tick; here by half a second) puts no row after "now"."""
+    rt, ui = ui_router()
+    with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
+        asyncio.run(rt.poll())
+        c.post("/v1/systemone", json={"state": "Doc", "questions": {}})
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() - 0.5)
+        d = c.get("/ui/state").json()
+    (row,) = d["recent"]
+    assert d["started"] <= row[0] <= d["now"]
 
 
 def test_state_is_read_at_most_once_a_second_per_key_and_never_shared_across_keys():

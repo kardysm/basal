@@ -21,7 +21,7 @@ log behave as in `--mode fast`. Not available in the ports: the evidence output 
 # lists any, make it once with --clear in place of --allow-existing
 uv python install cpython-3.12-macos-aarch64-none
 uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-mlx && source ~/basal-mlx/bin/activate
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.1.tar.gz"
+uv pip install "basal-engine[mlx]"
 basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx --port 8000
 
 # Ollama: the -GGUF folder gives the tokenizer, chat template and calibration; Ollama serves the weights
@@ -117,14 +117,40 @@ exported on the Mac (same tools). Ollama rows: latency only. Rows are the upload
 - **Recommendation for basal-1.5-mini:** use `-MLX-8bit` (1.8 GB, agreement 0.998) or GGUF `Q4_K_M` (1.0 GB, 0.964);
   `-MLX-fp4` costs about 3.6 accuracy points.
 
+## Results: basal-omni (GGUF)
+
+Measured 8 Nov 2026 on an Apple M4 Pro (24 GB, macOS 15.7), basal 3.0 development tree `1df95fe`,
+llama-cpp-python 0.3.36 (Metal), `basal-serve --mode gguf` with each `-GGUF` folder's `CALIBRATION.gguf.json`. Requests:
+81 requests of our backend parity set (1 to 40 questions each, states of up to about 6,000 tokens; 660 decisions),
+one at a time; the reference is the same requests on CUDA (an H100, eager float32 and bf16, 4 Nov 2026), with the same
+weights. Agreement with bf16 on the choice / noul / score decisions with 2-10 options, and where bf16's margin is at
+least 0.2, as in the gate of [OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text). This set has no gold answers (no
+accuracy or ECE), so these rows check each file against CUDA.
+
+| model, file | size | top answer = CUDA float32 | largest probability change | agreement 2-10 (bf16) | at margin >= 0.2 | 81 requests, one at a time |
+|---|---|---|---|---|---|---|
+| basal-omni-1.0-mini, `-GGUF` `Q8_0` | 7.9 GB | 1.000 | 0.051 | 0.9958 | 1.000 | 273 s |
+| basal-omni-pico, `-GGUF` `Q8_0` | 0.8 GB | 0.9985 | 0.022 | 0.9958 | 1.000 | 556 s |
+| basal-omni-pico, `Q4_K_M` (from F16, no importance matrix) | 0.5 GB | 0.956 | 0.25 | 0.891 | 1.000 | 560 s |
+
+- **Use `Q8_0`.** pico's `Q4_K_M` changes 29 of 660 answers (5 where float32's margin is at least 0.05) and agrees
+  with bf16 on 0.891 of the 2-10-option decisions, below every port that passed the gate (the lowest: 0.9709), as
+  basal-omni-1.0-mini's `Q4_K_M` (0.9020, [OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text)).
+- **On a Mac, pico runs about 10x faster through MLX than through GGUF**: the same 81 requests in 52.9 s with
+  `--mode mlx` (its bf16 weights, float32 compute) against 556 s with `--mode gguf`, because llama.cpp decodes a
+  Qwen3.5 model one prompt at a time ([GGUF.md](GGUF.md)). basal-omni-1.0-mini: 235 s with its `-MLX` port, 273 s with
+  `Q8_0` ([HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb)).
+- At `Q8_0` mini changed no answer of CUDA float32's and pico one, a near-tie (float32 margin 0.002); both files gave
+  byte-identical answers to an earlier run of the same requests on basal 2.5.3 (`8e80d3e`).
+
 ## FP8 and NVFP4 checkpoints for vLLM (NVIDIA GPUs)
 
 `Remek/basal-1.5-{4.5B,max,mini}-{FP8,NVFP4}`: NVIDIA ModelOpt post-training quantisation, as for basal-1.0
 (`FP8_DEFAULT_CFG` / `NVFP4_DEFAULT_CFG`; the output head and the token embeddings stay in bf16, because the decision is
 read from the head's letter logits), calibrated on 512 decision prompts of the calibration split in both option orders
 (no development or test items), exported as standard Hugging Face checkpoints. Served with
-`basal-serve --model Remek/basal-1.5-4.5B-FP8 --mode vllm` (`basal[vllm]`). `CALIBRATION.json` keeps the bf16 model's
-temperatures; its thresholds carry a note that they are not validated for the quantised checkpoint.
+`basal-serve --model Remek/basal-1.5-4.5B-FP8 --mode vllm` (`basal-engine[vllm]`). `CALIBRATION.json` keeps the bf16
+model's temperatures; its thresholds carry a note that they are not validated for the quantised checkpoint.
 
 Measured with `basal-bench --modes eager-fp32 vllm` on an NVIDIA RTX PRO 6000 Blackwell (sm120, 96 GB; vLLM 0.30.0,
 native kernels: CUTLASS FP8 and CUTLASS NVFP4 GEMM) on the 1,000 development decisions of the vLLM / SGLang engine
@@ -154,8 +180,8 @@ call.
   `nvidia-modelopt[torch,hf]==0.47.0` with **`transformers==5.14.1`** (ModelOpt 0.47 requires transformers < 5.15; the
   basal engine itself pins 5.17.0; 5.14.1 reads the transformers-5 configs of the models, including `rope_parameters`
   with rotary base 1,000,000, checked before quantising) and torch 2.14.1 (CUDA 13.0). Serving / measuring: vLLM 0.30.0
-  (its own torch 2.13.0 and transformers 5.18.0) with the basal package installed `--no-deps`. Shipped: `-FP8` for all
-  three models and `-NVFP4` for the 4.5B (with its −2.8-point note) and max; mini's NVFP4 is not released.
+  (its own torch 2.13.0 and transformers 5.18.0) with the basal-engine package installed `--no-deps`. Shipped: `-FP8`
+  for all three models and `-NVFP4` for the 4.5B (with its −2.8-point note) and max; mini's NVFP4 is not released.
 
 ## Format choice (measured on a development 4.5B checkpoint)
 
@@ -243,7 +269,11 @@ In such a file the certified confidence thresholds are copied from the bf16 mode
   the state.
 - **Memory.** The MLX backend wires its weights and caps MLX's buffer cache at 2 GB. Without the cap the cache grew
   towards the whole recommended working set (17 GB on a 24 GB Mac), one entry per new input shape, and pushed the
-  machine into swap. The 4-bit ports fit 8 GB Macs; bf16 needs about 12 GB free.
+  machine into swap. Per model: the 4-bit ports of the 4.5B models fit 8 GB Macs, and their bf16 weights need about
+  12 GB free; basal-omni-1.0-mini's bf16 weights alone are 15 GB, so on a 24 GB Mac serve its 8-bit `-MLX` port (8.4
+  GB of MLX memory at its peak), and basal-omni-pico, computed in float32 from its bf16 repository, takes 3.8 GB (Apple
+  M4 Pro 24 GB, 8 Nov 2026, basal 3.0 development tree `ee919dc`;
+  [HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb)).
 - **Top-20.** Both HTTP engines return the 20 most likely tokens at the answer position; a letter outside them counts as
   probability 0 (it is below the 20th token). The option letters dominate the answer position, so this does not change
   decisions.

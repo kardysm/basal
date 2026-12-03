@@ -342,12 +342,14 @@ def test_each_graph_warmed_up_once_before_its_capture(monkeypatch):
 
 
 @pytest.mark.parametrize("prefix", [False, True])
-def test_warm_captures_largest_first_after_every_warm_up(prefix):
-    """warm() (Llama) runs every graph's warm-up calls first, in the grid's order (torch.compile compiles there, so
-    the compiled kernels do not change), then captures the plain graphs, the most tokens first, so each capture can
-    reuse the pool blocks a larger one freed, then the pass-2 graphs, the smallest first (_capture_deferred's memory
-    budget keeps the commonest); replays still answer as separate forwards. With --prefix-cache the two pass-2
-    families share shapes: each graph is still warmed up and captured once."""
+def test_warm_warms_each_familys_first_shapes_then_captures_largest_first(prefix, capsys):
+    """warm() (Llama) warms up, in the grid's order (torch.compile compiles there, so the compiled kernels do not
+    change), the plain shapes of the first two lengths and the pass-2 shapes of every (rows, branch length) at its
+    first root length, before any capture; then captures every graph once (the others without a warm-up call): the
+    plain graphs the most tokens first, so each capture can reuse the pool blocks a larger one freed, then the pass-2
+    graphs, the smallest first (_capture_deferred's memory budget keeps the commonest); replays still answer as
+    separate forwards. With --prefix-cache the two pass-2 families share shapes: each graph is still captured once.
+    A start-up line counts the graphs captured without a warm-up call."""
     from basal.engine import _graph_tokens
 
     class Order(Stub):
@@ -359,7 +361,7 @@ def test_warm_captures_largest_first_after_every_warm_up(prefix):
             return GraphBackend._capture(self, key, fn, *static)
 
         def _warm_up(self, fn, static):
-            self.events.append(("warm", None))
+            self.events.append(("warm", self.events[-1][1]))
             fn(*static)
 
         def _record(self, key, fn, static):
@@ -376,13 +378,97 @@ def test_warm_captures_largest_first_after_every_warm_up(prefix):
     first = kinds.index("capture")
     caps = [k for kind, k in be.events if kind == "capture"]
     requests = [k for kind, k in be.events if kind == "request"]
-    assert "warm" not in kinds[first:] and kinds.count("warm") == len(caps) == len(set(caps)) == len(set(requests)) > 20
+    warmed = [k for kind, k in be.events if kind == "warm"]
+    assert "warm" not in kinds[first:] and len(caps) == len(set(caps)) == len(set(requests)) > 20
     assert (len(requests) > len(set(requests))) == prefix  # the shared shapes asked for twice
+    firsts = {}
+    for k in (k for k in dict.fromkeys(requests) if k[0] == "x"):
+        firsts.setdefault(k[1:3], k[3])
+    want = [k for k in dict.fromkeys(requests) if k[0] == "p" and k[2] in be.PLAIN_LENS[:2] or
+            k[0] == "x" and k[3] == firsts[k[1:3]]]
+    assert warmed == want and len(warmed) < len(caps)  # the grid's order, each once
+    assert be._cold == set(caps) - set(warmed) and be.cold_retries == 0
+    out = capsys.readouterr().out
+    assert f"basal: {len(caps)} CUDA graphs captured, {len(caps) - len(warmed)} of them without a warm-up call" in out
+    assert "fell back" not in out
     plain, pass2 = [k for k in caps if k[0] != "x"], [k for k in caps if k[0] == "x"]
     assert caps == plain + pass2 and plain and pass2
     assert [_graph_tokens(k) for k in plain] == sorted(map(_graph_tokens, plain), reverse=True)
     assert [_graph_tokens(k) for k in pass2] == sorted(map(_graph_tokens, pass2))
     check(be, groups(random.Random(7)))
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+def test_a_failed_cold_capture_falls_back_to_the_warm_up_of_every_shape(prefix, capsys):
+    """A shape captured without a warm-up call whose forward would compile again raises inside its capture under
+    fail_on_recompile (the stub raises once, for the first cold plain graph of more than one row, as Dynamo does for a
+    shape the graphs compiled so far do not cover). The start then falls back to the warm-up of before: the graphs
+    captured so far are dropped, every shape not warmed up yet is warmed up in the grid's order before any capture
+    (each compiled forward sees its shapes in the order it saw them before, so it compiles where it did: a compile at
+    the failing shape gave other kernels on a GPU), then every graph is captured again, in the same order and outside
+    fail_on_recompile, and the start-up line says the start fell back. Replays still answer as separate forwards.
+    Running out of memory in a cold capture is raised as before, without a warm-up."""
+    from torch._dynamo import eval_frame
+
+    from basal.engine import _graph_tokens
+
+    class Fallback(Stub):
+        SUFFIX_LENS = PREFIX_SFX = [8, 16]
+        PREFIX_ROWS = [1, 2, 4]
+
+        def _capture(self, key, fn, *static):  # the engine's _capture, its steps observed
+            self.events.append(("request", key))
+            self.key_of[id(static[0])] = key
+            return GraphBackend._capture(self, key, fn, *static)
+
+        def _warm_up(self, fn, static):
+            self.events.append(("warm", self.key_of[id(static[0])]))
+            fn(*static)
+
+        def _record(self, key, fn, static):
+            stance = eval_frame._stance.stance
+            if stance == "fail_on_recompile" and key[0] == "p" and key[1] > 1 and self.failed is None:
+                self.failed = key
+                raise RuntimeError("Detected recompile when torch.compile stance is 'fail_on_recompile'")
+            self.events.append(("capture", key, stance))
+            r = Replay(fn, static)
+            self.graphs[key] = (r, *static, r.out)
+            return self.graphs[key]
+
+    Fallback.prefix = prefix
+    be = Fallback(tiny())
+    be.events, be.key_of, be.failed = [], {}, None
+    be.warm()
+    ev = be.events
+    requests = list(dict.fromkeys(e[1] for e in ev if e[0] == "request"))
+    cold = [k for k in requests if k in be._cold]
+    assert be.failed in cold and be.cold_retries == 1
+    first = next(i for i, e in enumerate(ev) if e[0] == "capture")  # (before the failure: the larger graphs)
+    late = [i for i, e in enumerate(ev) if e[0] == "warm" and i > first]
+    assert [ev[i][1] for i in late] == cold  # every shape not warmed up yet, in the grid's order, once
+    assert all(e[0] == "warm" for e in ev[late[0]: late[-1] + 1])  # before any capture
+    caps = [e for e in ev[late[-1] + 1:] if e[0] == "capture"]
+    keys = [k for _, k, _ in caps]
+    assert sorted(keys) == sorted(requests) and set(be.graphs) == set(requests)
+    assert {stance for _, _, stance in caps} == {"default"}
+    plain, pass2 = [k for k in keys if k[0] != "x"], [k for k in keys if k[0] == "x"]
+    assert keys == plain + pass2
+    assert [_graph_tokens(k) for k in plain] == sorted(map(_graph_tokens, plain), reverse=True)
+    assert [_graph_tokens(k) for k in pass2] == sorted(map(_graph_tokens, pass2))
+    out = capsys.readouterr().out
+    assert f"graph {be.failed} needed a warm-up call" in out
+    assert f"basal: {len(requests)} CUDA graphs captured after the warm-up of every shape" in out and "fell back" in out
+    check(be, groups(random.Random(7)))
+
+    calls = []
+
+    def oom(key, fn, static):
+        calls.append("oom")
+        raise torch.OutOfMemoryError("CUDA out of memory")
+    be._record, be._warm_up = oom, lambda fn, static: calls.append("warm")
+    with pytest.raises(torch.OutOfMemoryError):
+        GraphBackend._record_cold(be, ("p", 1, 64), None, ())
+    assert calls == ["oom"]  # no warm-up, no second capture
 
 
 @pytest.mark.parametrize("card", [24, 1000])
@@ -577,6 +663,102 @@ def test_many_long_branches_are_split():
     check(be, [(toks, [[10, 11]] * 6)])
 
 
+def split_group(rnd, roots=1, root_prompt=False):
+    """A group that _units splits into 4 parts per root (be.BRANCH_TOKENS 12): 8 prompts of 6 tokens below each root
+    of 60 tokens (beyond Stub's largest graph, 48: one part per forward), roots of one length but other tokens; with
+    root_prompt also the first root itself as a prompt (a readout inside the root)."""
+    toks = []
+    for r in range(roots):
+        state = [1 + r] + [rnd.randrange(3, 50) for _ in range(59)]
+        toks += [state + [20 + q % 3, 21, 22 + q, 30, 31, 32] for q in range(8)]
+    if root_prompt:
+        toks.append(list(toks[0][:60]))
+    return toks, [[30, 31]] * len(toks)
+
+
+def root_passes(be, one_forward):
+    """be with BRANCH_TOKENS 12 and one_forward set; -> the list its pass-1 forwards of 60-token roots go to (in
+    chunks with one_forward 0, _continue; else one forward)."""
+    be.BRANCH_TOKENS, be.one_forward, seen = 12, one_forward, []
+    cont, fwd = be._continue, be._forward
+    if one_forward:
+        be._forward = lambda ids, *a, **k: (ids.shape[1] == 60 and seen.append(60)) or fwd(ids, *a, **k)
+    else:
+        be._continue = lambda t, *a, **k: (not a and seen.append(len(t))) or cont(t, *a, **k)
+    return seen
+
+
+@pytest.mark.parametrize("one_forward", [0, 1000])
+@pytest.mark.parametrize("bits", [None, 16, 8])
+def test_parts_of_a_split_group_read_their_root_once(one_forward, bits):
+    """A group with more than BRANCH_TOKENS below a root beyond the largest graph (a rank stage over hundreds of
+    passages in one context, navigate's last stage) is split into parts, one per forward, and each computed the same
+    root in pass 1 again (in chunks or in one forward). The first part's keys / values are now read by the others:
+    one pass 1 instead of 4, and every probability the same bits as with each part computing its own (the same
+    forward of the same tokens). Also with the state cache (cut at the state; 8 bits too: the parts read the
+    computed keys, not the quantised entry), whose entries and hits are as before."""
+    from basal.engine import StateCache
+    m = tiny()
+    out = {}
+    for share in (False, True):
+        be = Stub(m)
+        be.SHARE_SPLIT_ROOTS = share
+        seen = root_passes(be, one_forward)
+        toks, lids = split_group(random.Random(0))
+        g = (toks, lids)
+        if bits:
+            be.state_cache = StateCache(1e9, bits=bits)
+            g = (toks, lids, 60)
+        assert len(be._units([g])) == 4
+        out[share] = (check(be, [g]), len(seen), be.state_cache.stats() if bits else None)
+    assert out[False][1] == 4 and out[True][1] == 1
+    assert out[True][0] == out[False][0] and out[True][2] == out[False][2]
+
+
+def test_split_roots_are_shared_only_where_exact():
+    """Parts share a root only when it is the same tokens (two roots of one length in one group: one pass 1 each), never
+    a part with a readout inside the root (a prompt that is the root itself: it computes its own), and only within
+    SPLIT_ROOT_BYTES (0: every part computes its own, as before); a root within the largest graph is not shared (its
+    parts run together in a plain graph's rows). Every probability the same bits as without sharing."""
+    m = tiny()
+
+    def run(share, toks, lids, **kw):
+        be = Stub(m)
+        be.SHARE_SPLIT_ROOTS = share
+        for k, v in kw.items():
+            setattr(be, k, v)
+        seen = root_passes(be, 0)
+        return check(be, [(toks, lids)]), len(seen)
+
+    for case, want in (({"roots": 2}, 2), ({"root_prompt": True}, 2)):
+        toks, lids = split_group(random.Random(1), **case)
+        (a, n0), (b, n1) = run(False, toks, lids), run(True, toks, lids)
+        assert a == b and n0 > n1 == want, case
+    toks, lids = split_group(random.Random(2))
+    (a, n0), (b, n1) = run(False, toks, lids), run(True, toks, lids, SPLIT_ROOT_BYTES=0)
+    assert a == b and n0 == n1 == 4
+    be = Stub(m)
+    be.BRANCH_TOKENS = 12
+    short = [t[20:] for t in toks]  # 40-token roots: within the largest graph
+    assert len(be._units([(short, lids)])) > 1 and be._split_roots(be._units([(short, lids)]), {}) == {}
+
+
+def test_dual_and_prefix_bidirectional_models_never_share_split_roots():
+    """Split-root sharing is for models read one way only: a prefix-bidirectional or dual model (pb) keeps one root
+    per part, as before (four pass-1 forwards of the 60-token root, not one), with the same probabilities."""
+    m = tiny()
+    toks, lids = split_group(random.Random(3))
+    out = []
+    for pb in (None, {"max_prefix": 4096}):
+        be = Stub(m)
+        be.pb = pb
+        seen = root_passes(be, 0)
+        units = be._units([(toks, lids)])
+        assert len(units) == 4 and bool(be._split_roots(units, {})) == (pb is None)
+        out.append((check(be, [(toks, lids)]), len(seen)))
+    assert out[0][1] == 1 and out[1][1] == 4 and out[0][0] == out[1][0]
+
+
 def test_long_warm_up_runs_after_one_forward_is_set(monkeypatch):
     """warm() sets one_forward from the memory its graphs left before it runs the long shapes, so they warm up the path a
     request of their length takes (one forward, not chunks)."""
@@ -592,3 +774,147 @@ def test_long_warm_up_runs_after_one_forward_is_set(monkeypatch):
     monkeypatch.setattr(Stub, "run_shared", spy)
     be.warm()
     assert seen and all(n == 1000 for n in seen)
+
+
+def test_fp8_compiles_its_llama_forwards_in_inductors_deterministic_mode(monkeypatch):
+    """--mode fp8 (torchao's FP8 activations): the compiled Llama forwards also run in Inductor's deterministic mode,
+    so the reduction kernels of the activation quantisation (amax per row, fused with the SiLU product and the scale)
+    take one config, untimed; timed, each cold start kept other picks and answered differently (RTX PRO 6000,
+    basal-2.0-mini: two cold starts 0 of 36 answers identical). The lean layer (--lean) gets the same. bf16 (no
+    quantisation) keeps its options, so its kernels and answers are those of before; pointwise autotuning stays off in
+    both."""
+    import basal.engine as engine
+    calls = []
+    monkeypatch.setattr(engine.torch, "compile", lambda fn, **kw: (calls.append(kw), fn)[1])
+    monkeypatch.delenv("BASAL_POINTWISE_AUTOTUNE", raising=False)
+    engine.compile_llama(lambda: 0, dynamic=True)
+    engine.compile_llama(lambda: 0, dynamic=True, deterministic=True)
+    assert calls[0] == dict(options={"triton.autotune_pointwise": False}, dynamic=True)
+    assert calls[1] == dict(options={"triton.autotune_pointwise": False, "deterministic": True,
+                                     "coordinate_descent_tuning": False}, dynamic=True)
+
+    asked = []
+    monkeypatch.setattr(engine, "compile_llama", lambda fn, **kw: (asked.append(kw.get("deterministic")), fn)[1])
+    monkeypatch.setattr(engine, "merge_projections", lambda model: 0)
+    monkeypatch.setattr(engine, "quantize", lambda model, quant: None)
+    for quant, lean, scope, want in ((None, False, True, [False]), ("fp8", False, True, [True]),
+                                     ("fp8", False, "layer", [True]), ("nvfp4", False, True, [False]),
+                                     ("fp8", "on", True, [True]), ("fp8", "pass2", True, [True, True]),
+                                     (None, "pass2", True, [False, False])):
+        be = GraphBackend.__new__(GraphBackend)
+        be.model, be.fp8_checkpoint = tiny(), False
+        asked.clear()
+        GraphBackend._llama_init(be, "off", quant, lean, "dense", scope)
+        assert asked == want, (quant, lean, scope, asked)  # (--lean: its layer first, then the forward if it is ours)
+
+
+def test_basals_other_compiled_functions_time_nothing(monkeypatch):
+    """engine.compile_untimed, the torch.compile of basal-omni's (Gemma 4) forward pieces and flex_attention, Qwen3.5's
+    layer functions, the block-quantised activations and the FP8 checkpoints' cast: Inductor's deterministic mode,
+    pointwise autotuning off and coordinate-descent tuning off, so no kernel is timed at a first launch. With pointwise
+    autotuning on (deterministic mode alone), two cold starts of a dual basal-omni model kept other block shapes for 17
+    of 36 kernels and answered its long rank requests differently. TORCHINDUCTOR_DETERMINISTIC=0 drops
+    deterministic mode only."""
+    import basal.engine as engine
+    import basal.gemma4_graph as g4
+    calls = []
+    monkeypatch.setattr(engine.torch, "compile", lambda fn, **kw: (calls.append(kw), fn)[1])
+    monkeypatch.delenv("TORCHINDUCTOR_DETERMINISTIC", raising=False)
+    untimed = {"triton.autotune_pointwise": False, "coordinate_descent_tuning": False, "deterministic": True}
+    engine.compile_untimed(lambda: 0, dynamic=True)
+    g4._compile(lambda: 0)
+    assert calls == [dict(options=untimed, dynamic=True), dict(options=untimed)]
+    monkeypatch.setenv("TORCHINDUCTOR_DETERMINISTIC", "0")
+    calls.clear()
+    g4._compile(lambda: 0)
+    assert calls == [dict(options={**untimed, "deterministic": False})]
+
+
+def test_every_torch_compile_in_basal_goes_through_its_untimed_wrappers():
+    """No compiled function of basal reaches torch.compile except through compile_llama (the Llama forwards: pointwise
+    autotuning off; --mode fp8 also deterministic) or compile_untimed (the rest): a bare torch.compile would time its
+    kernels at their first launch and could answer differently at every cold start."""
+    import ast
+    import pathlib
+
+    import basal
+    found = []
+    for path in sorted(pathlib.Path(basal.__file__).parent.glob("*.py")):
+        stack = []
+
+        class Calls(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Call(self, node):
+                f = node.func
+                if isinstance(f, ast.Attribute) and f.attr == "compile" and getattr(f.value, "id", None) == "torch":
+                    found.append((path.name, stack[0] if stack else "<module>"))
+                self.generic_visit(node)
+        Calls().visit(ast.parse(path.read_text(encoding="utf-8")))
+    assert sorted(set(found)) == [("engine.py", "compile_llama"), ("engine.py", "compile_untimed")], found
+
+
+def test_fp8_quantisation_leaves_inductors_settings_alone(monkeypatch):
+    """--mode fp8: torchao's FP8 config is built with set_inductor_config=False. By default its transform calls torchao's
+    recommended_inductor_config_setter, which switched Inductor's coordinate-descent tuning on for the whole process:
+    every kernel timed at its first launch, and on an RTX PRO 6000 each cold start kept other pointwise configs and
+    landed in one of two answer sets. nvfp4's config (torchao's mx formats) has no such setting and is built as before."""
+    import sys
+    import types
+
+    import basal.engine as engine
+    made, applied = [], []
+
+    class Cfg:
+        def __init__(self, **kw):
+            made.append((type(self).__name__, kw))
+
+    class Float8DynamicActivationFloat8WeightConfig(Cfg):
+        pass
+
+    class NVFP4DynamicActivationNVFP4WeightConfig(Cfg):
+        pass
+
+    q = types.ModuleType("torchao.quantization")
+    q.quantize_ = lambda model, cfg: applied.append(cfg)
+    q.Float8DynamicActivationFloat8WeightConfig, q.PerRow = Float8DynamicActivationFloat8WeightConfig, lambda: "row"
+    mx = types.ModuleType("torchao.prototype.mx_formats")
+    mx.NVFP4DynamicActivationNVFP4WeightConfig = NVFP4DynamicActivationNVFP4WeightConfig
+    for name, mod in (("torchao", types.ModuleType("torchao")), ("torchao.quantization", q),
+                      ("torchao.prototype", types.ModuleType("torchao.prototype")), ("torchao.prototype.mx_formats", mx)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    model = types.SimpleNamespace(model="decoder")
+    monkeypatch.setattr(engine, "TORCHAO_VERSION", [])
+    engine.quantize(model, "fp8")
+    engine.quantize(model, "nvfp4")
+    assert made == [("Float8DynamicActivationFloat8WeightConfig", {"granularity": "row", "set_inductor_config": False}),
+                    ("NVFP4DynamicActivationNVFP4WeightConfig", {"use_triton_kernel": False})]
+    assert len(applied) == 2
+
+
+def test_nvfp4_warms_up_every_shape_instead_of_a_cold_capture(monkeypatch):
+    """--mode nvfp4: torchao's NVFP4 forward compiles again past a family's first shapes (the plain graph (1, 8192) on
+    an RTX PRO 6000), so every start failed its cold capture and fell back to the warm-up of every shape after
+    capturing for nothing. nvfp4 now takes that warm-up straight away (COLD_CAPTURE off, as for fast-exit and Qwen3.5):
+    every shape is warmed up before its capture. bf16 and fp8 keep the cold capture of the shapes past each family's
+    first ones."""
+    import basal.engine as engine
+    monkeypatch.setattr(engine, "compile_llama", lambda fn, **kw: fn)
+    monkeypatch.setattr(engine, "merge_projections", lambda model: 0)
+    monkeypatch.setattr(engine, "quantize", lambda model, quant: None)
+    for quant, lean, cold in ((None, False, True), ("fp8", False, True), ("nvfp4", False, False),
+                              ("nvfp4", "on", False), ("nvfp4", "pass2", False)):
+        be = GraphBackend.__new__(GraphBackend)
+        be.model, be.fp8_checkpoint = tiny(), False
+        GraphBackend._llama_init(be, "off", quant, lean, "dense", True)
+        assert be.COLD_CAPTURE is cold, (quant, lean)
+        be.gemma, be._warmed = None, None
+        keys = [("p", b, L) for L in (128, 256, 384) for b in (1, 2, 4)]
+        warmed = [k for k in keys if be._needs_warm_up(k)]
+        assert warmed == (keys[:6] if cold else keys), (quant, lean, warmed)
+    assert GraphBackend.COLD_CAPTURE is True  # (an instance setting, not the class's)

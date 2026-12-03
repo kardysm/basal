@@ -111,12 +111,12 @@ from . import __version__
 from . import tasks as task_types
 from .cli import add_api_key, headers, positive, refused
 from .engine import resolve
-from .jsonl import read_lines
+from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
 from .server import (MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
                      calibration_file, calibration_name, certified, check_calibration, default_mode, identity_mismatch,
-                     load_calibration, model_content_id, model_files_id, model_identity, refuse_lean_flex, temper, temperature, to_items,
-                     validate_baseline)
+                     load_calibration, model_content_id, model_files_id, model_identity, model_weights_id,
+                     refuse_lean_flex, temper, temperature, to_items, validate_baseline)
 from .sets import label_set_id
 from .sets import select as select_set
 from .textio import read_text
@@ -311,7 +311,7 @@ def task_units(name, q, gold, state, lang=None):
     keys = task_types.field_keys(q.get("schema") or {})
     for path, kind, spec in task_types.leaves(q.get("schema") or {}):
         found, v = _at(gold, keys[path])
-        if found and kind != "enum_list":  # a label set has no certified threshold
+        if found and kind not in ("enum_list", "list"):  # (a label set or a list: no certified threshold)
             out.append((path, (kind, field_gold(path, kind, spec, v, lang))))
     if not out:
         raise ValueError("gold labels no field (enum, boolean, string, number or integer) of the schema")
@@ -522,21 +522,37 @@ def is_cert(group):
     return int(hashlib.sha256(group.encode()).hexdigest(), 16) % 10 < 3
 
 
-def fit_temperature(rows):
-    """Temperature minimising the NLL of the gold answers on a log grid over T_GRID."""
-    K = max(len(r["p"]) for r in rows)
+T_POINTS = np.exp(np.linspace(np.log(T_GRID[0]), np.log(T_GRID[1]), 241))  # the grid of fit_temperature
+
+
+def row_nll(rows, K):
+    """The NLL of each row's gold answer at every temperature of T_POINTS, the rows padded to K options with -inf
+    -> array (len(T_POINTS), len(rows)). A row's values depend only on the row and K (not on the other rows)."""
     L = np.full((len(rows), K), -np.inf)
     for i, r in enumerate(rows):
         L[i, : len(r["p"])] = np.log(np.clip(r["p"], 1e-12, 1))
     gold = np.array([r["gold"] for r in rows])
-    grid = np.exp(np.linspace(np.log(T_GRID[0]), np.log(T_GRID[1]), 241))
-    nll = []
-    for t in grid:
+    out = np.empty((len(T_POINTS), len(rows)))
+    for j, t in enumerate(T_POINTS):
         z = L / t
         m = z.max(1, keepdims=True)
-        lse = m[:, 0] + np.log(np.exp(z - m).sum(1))
-        nll.append(float(np.mean(lse - z[np.arange(len(rows)), gold])))
-    return float(grid[int(np.argmin(nll))])
+        out[j] = m[:, 0] + np.log(np.exp(z - m).sum(1)) - z[np.arange(len(rows)), gold]
+    return out
+
+
+def fit_temperature(rows, memo=None):
+    """Temperature minimising the mean NLL of the gold answers on the log grid T_POINTS over T_GRID (the first of
+    equal minima). memo: a dict kept by the caller across fits on overlapping rows (lofo: one fit per family left
+    out) with each row's NLLs at this fit's padding K, {(id(row), K): array}; the rows must stay alive and unchanged
+    while it is used. The means are the same bit for bit as without it."""
+    K = max(len(r["p"]) for r in rows)
+    memo = {} if memo is None else memo
+    new = [r for r in rows if (id(r), K) not in memo]
+    if new:
+        for r, v in zip(new, row_nll(new, K).T):
+            memo[id(r), K] = v
+    nll = np.stack([memo[id(r), K] for r in rows], axis=1).mean(1)
+    return float(T_POINTS[int(np.argmin(nll))])
 
 
 def buckets_cover(buckets, prim="choice", lo=2, hi=255):
@@ -643,22 +659,24 @@ def levels(cs):
 
 def icc(cs, groups):
     """The intraclass correlation of the errors of decisions (confidence, correct) within their groups (one-way ANOVA
-    estimator, clipped to [0, 1]): 0 when no group holds two decisions or there is no error to share. When one claim
+    estimator, clipped to [0, 1]): 0 for singleton groups; maximal dependence when error variation cannot be estimated. When one claim
     or field of a document is wrong the others are likelier wrong too; the bound then counts fewer independent
     decisions (design_effect)."""
     by = defaultdict(list)
     for (_, ok), g in zip(cs, groups):
         by[g].append(0.0 if ok else 1.0)
     N, k = len(cs), len(by)
-    if N == k or k < 2:
+    if N == k:
         return 0.0
+    if k < 2:
+        return 1.0  # one group gives no information on between-group variance
     y = sum(sum(v) for v in by.values()) / N
     ssb = sum(len(v) * (sum(v) / len(v) - y) ** 2 for v in by.values())
     ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in by.values())
     msb, msw = ssb / (k - 1), ssw / (N - k)
     n0 = (N - sum(len(v) ** 2 for v in by.values()) / N) / (k - 1)
     den = msb + (n0 - 1) * msw
-    return min(1.0, max(0.0, (msb - msw) / den)) if den > 0 else 0.0
+    return min(1.0, max(0.0, (msb - msw) / den)) if den > 0 else 1.0
 
 
 def design_effect(cs, groups):
@@ -903,18 +921,19 @@ def blend(T_fit, T_old, n, min_per_type):
     return float(math.exp(w * math.log(T_fit) + (1 - w) * math.log(T_old))), w
 
 
-def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=()):
+def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=(), memo=None):
     """Temperatures per type (and per choice bucket for format 2) fitted on FIT rows where there are enough decisions,
     blended with the shipped ones from min_blend decisions (0: never), else the shipped ones; the types in `keep`
-    (--keep-shipped) take the shipped ones as they are -> (temps, source, buckets, bucket source)."""
+    (--keep-shipped) take the shipped ones as they are -> (temps, source, buckets, bucket source). memo: see
+    fit_temperature."""
     temps, source = {}, {}
     min_per_type = max(1, min_per_type)  # 0 would fit a type that has no decision at all (max() of nothing)
     for t in PRIMS:
         rs = [r for r in fit_rows if r["prim"] == t]
         if len(rs) >= min_per_type:
-            temps[t], source[t] = fit_temperature(rs), f"fitted on {len(rs)} FIT decisions"
+            temps[t], source[t] = fit_temperature(rs, memo), f"fitted on {len(rs)} FIT decisions"
         elif min_blend and len(rs) >= min_blend:
-            temps[t], w = blend(fit_temperature(rs), shipped_T.get(t, 1.0), len(rs), min_per_type)
+            temps[t], w = blend(fit_temperature(rs, memo), shipped_T.get(t, 1.0), len(rs), min_per_type)
             source[t] = (f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
                          + ("shipped" if t in shipped_T else "default 1.0"))
         elif t in shipped_T:
@@ -926,11 +945,11 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
             rs = [r for r in fit_rows if r["prim"] == "choice" and lo <= len(r["p"]) <= hi]
             old = (shipped_B.get("choice") or {}).get(name)
             if len(rs) >= min_per_type:
-                buckets.setdefault("choice", {})[name] = fit_temperature(rs)
+                buckets.setdefault("choice", {})[name] = fit_temperature(rs, memo)
                 bsource[name] = f"fitted on {len(rs)} FIT decisions"
             elif min_blend and len(rs) >= min_blend:
                 buckets.setdefault("choice", {})[name], w = blend(
-                    fit_temperature(rs), old if old is not None else temps.get("choice", 1.0), len(rs), min_per_type)
+                    fit_temperature(rs, memo), old if old is not None else temps.get("choice", 1.0), len(rs), min_per_type)
                 bsource[name] = (f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
                                  + ("shipped bucket" if old is not None else "type temperature"))
             elif old is not None:
@@ -962,12 +981,13 @@ def lofo(fit_rows, cert_rows, shipped_T, shipped_B, min_per_type, fmt, min_famil
         return {t: dict(n=0, n_families=0, mean=None, pooled=None, reference=(reference or {}).get(t), regression=None,
                         reason='one family: give "family" on the lines or questions') for t in types}
     per, pooled, rng = defaultdict(list), defaultdict(list), np.random.default_rng(seed)
+    memo = {}  # each FIT row's NLLs, computed once for all the fits (fit_temperature)
     for f in fams:
         held = [r for r in cert_rows if fam(r) == f]
         if not held:
             continue
         temps, _, buckets, _ = fit_temps([r for r in fit_rows if fam(r) != f], shipped_T, shipped_B,
-                                         min_per_type, fmt, min_blend, keep)
+                                         min_per_type, fmt, min_blend, keep, memo)
         for t in types:
             cs = served([r for r in held if r["prim"] == t], temps, buckets)
             pooled[t] += cs
@@ -1026,7 +1046,9 @@ def fit_fallback(sets, T, min_per_set=30):
             continue
         best = max(FALLBACK_GRID, key=lambda t: set_metrics(fit_p, t)["iou"])
         fitted, default = set_metrics(cert_p, best), set_metrics(cert_p, None)
-        out[sid] = dict(e, fallback_threshold=best, method="mean IoU on FIT over a log grid (null: the default rule)",
+        accepted = bool(cert_p) and fitted["iou"] is not None and fitted["iou"] >= default["iou"]
+        out[sid] = dict(e, fallback_threshold=best if accepted else None, fit_candidate=best,
+                        cert_accepted=accepted, method="mean IoU on FIT over a log grid (null: the default rule)",
                         cert={**fitted, **{f"{k}_default": v for k, v in default.items()}})
     return out
 
@@ -1243,16 +1265,21 @@ def check_keep(keep, baseline):
 
 # the engines with a calibration file of their own, CALIBRATION.<engine>.json (server.calibration_name); the others
 # (fast, eager, mps, strix: the bf16 path) share CALIBRATION.json
-ENGINE_FILES = ("fp8", "nvfp4", "int8", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
 
 
 def engine_family(engine):
     """The calibration file an engine name (calibration_name, or a file's "engine" field) stands for: its
-    CALIBRATION.<engine>.json engine (a vLLM preset: vllm), "bf16" for the engines of CALIBRATION.json, None when
-    unknown."""
+    CALIBRATION.<engine>.json engine (a vLLM preset: vllm; llamagraph.<quant> and mlx.metal[.q8]: kept distinct),
+    "bf16" for the engines of CALIBRATION.json, None when unknown."""
     if not engine or engine == "unknown":
         return None
-    head = str(engine).split(".")[0]
+    s = str(engine)
+    head = s.split(".")[0]
+    if head == "llamagraph" and "." in s:
+        return s
+    if s == "mlx.metal" or s.startswith("mlx.metal."):
+        return s
     return head if head in ENGINE_FILES else "bf16"
 
 
@@ -1266,17 +1293,22 @@ def file_engine(data, path):
     if not m:
         return None
     parts = m.group(1).split(".")[1:]
+    if len(parts) >= 2 and parts[0] == "llamagraph" and parts[1] in ("fp8", "int8", "nvfp4"):
+        return f"{parts[0]}.{parts[1]}"
+    if len(parts) >= 2 and parts[0] == "mlx" and parts[1] == "metal":
+        return "mlx.metal.q8" if len(parts) >= 3 and parts[2] == "q8" else "mlx.metal"
     return parts[0] if parts and parts[0] in ENGINE_FILES else "bf16"
 
 
-def check_keep_engine(keep, baseline, path, kind, quant, preset=None):
+def check_keep_engine(keep, baseline, path, kind, quant, preset=None, llama_graph=False, mlx_metal=False):
     """--keep-shipped: SystemExit when the compared file holds for another engine than this run's (its thresholds were
     certified on that engine's probabilities, which a bf16 file's are not for GGUF or MLX); a warning when it does not
     say which engine."""
     if not keep or not baseline:
         return
     name = Path(path).name if path else "the compared calibration"
-    have, want = file_engine(baseline, path), engine_family(calibration_name(kind, quant, preset) or "fast")
+    have = file_engine(baseline, path)
+    want = engine_family(calibration_name(kind, quant, preset, llama_graph, mlx_metal) or "fast")
     if have is None:
         print(f"warning: --keep-shipped: {name} does not say which engine it was fitted on (no \"engine\" field); its "
               "kept thresholds hold only on that engine's probabilities", file=sys.stderr)
@@ -1408,7 +1440,7 @@ def as_served(data, path, fmt=None):
 
 
 def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
-             fmt=None, served=None):
+             fmt=None, served=None, llama_graph=False, mlx_metal=False):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
     (server.load_calibration: the model's file for those orders when it ships one; a file fitted on other orders
     without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) and, with
@@ -1421,10 +1453,11 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     if off or (md is None and not path):
         return {}, None, None
     if orders is None:  # a server that does not report its orders: the file as it is
-        f = calibration_file(md, kind, path, quant, preset, layout)
+        f = calibration_file(md, kind, path, quant, preset, layout, llama_graph=llama_graph, mlx_metal=mlx_metal)
         data, why = (json.loads(read_text(f)) if f.exists() else {}), None
     else:
-        data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter)
+        data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter,
+                                        llama_graph=llama_graph, mlx_metal=mlx_metal)
     if why is None and identity is not None and data:
         imd, files = served if served is not None else (md, None)
         mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files)
@@ -1730,10 +1763,22 @@ def strict_check(report, min_family):
         sys.exit(1)
 
 
-def engine_name(kind, quant, preset=None):
+def engine_name(kind, quant, preset=None, llama_graph=False, mlx_metal=False):
     """The engine a calibration file is for (its "engine" field): the name of its CALIBRATION.<engine>.json, else
     fast for the basal CUDA engine and the backend's own name (eager, mps, gguf)."""
-    return calibration_name(kind, quant, preset) or {"graph": "fast", "exit": "fast"}.get(kind, kind or "unknown")
+    return calibration_name(kind, quant, preset, llama_graph, mlx_metal) or {"graph": "fast", "exit": "fast"}.get(
+        kind, kind or "unknown"
+    )
+
+
+def write_out(path, cal):
+    """The calibration file at --out, whole or not at all (an interrupted write leaves the file that was there); a
+    NaN or an infinity in it stops the tool, naming where, and writes nothing (basal-serve would read it as a
+    threshold)."""
+    try:
+        write_json(path, cal, indent=1)
+    except JSONLError as e:
+        raise SystemExit(f"basal-calibrate: no calibration file written: {e}") from None
 
 
 def refit(a, targets, reference, reference_name):
@@ -1771,27 +1816,30 @@ def refit(a, targets, reference, reference_name):
     why = validate_baseline(baseline, base_file.name, head.get("orders"), head.get("layout"),
                             (head.get("model") if head.get("model") not in (None, "None") else None,
                              head.get("revision"), head.get("adapter"), None, head.get("kind"),
-                             head.get("model_files"), head.get("model_content"))) if baseline else None
+                             head.get("model_files"), head.get("model_content"), head.get("model_weights"))) \
+        if baseline else None
     if baseline and not why and not a.calibration and head.get("baseline_why"):
         why = head["baseline_why"]  # the run left out this file's thresholds (the base model's under --adapter)
     if why:  # basal-serve's rule, for the model, orders and layout the rows were read with
         print(f"warning: {why} (the rows): its thresholds are not compared or kept (as in basal-serve)",
               file=sys.stderr)
         baseline = {k: v for k, v in baseline.items() if k not in UNVALIDATED_OUT}
+    lg = bool(head.get("llama_graph", False))
+    mm = bool(head.get("mlx_metal", False))
     check_keep_engine(check_keep(a.keep_shipped, baseline), baseline, base_file, head["kind"], head["quant"],
-                      head.get("vllm_preset"))
+                      head.get("vllm_preset"), lg, mm)
     cal, report = fit(rows, baseline, targets, a.min_per_type, head["fmt"], a.min_family, reference, a.min_per_set,
                       a.min_blend, a.conformal, a.keep_shipped)
     cal["gates"]["ece_reference"] = reference_name
-    cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"))
+    cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"), lg, mm)
     cal["fitted_on"] = dict(data=head["data"], decisions=sum(r["prim"] != "multi" for r in good),
                             requests=head["requests"], fit=report["n_fit"], cert=report["n_cert"],
                             per_type={t: r["n"] for t, r in report["types"].items()},
                             multi=sum(r["prim"] == "multi" for r in good), date=datetime.date.today().isoformat(),
                             model=head["model"], engine=head["engine"], orders=head["orders"],
                             split="FIT 70% / CERT 30% by group", tool=f"basal-calibrate {__version__} (--from-rows)")
-    cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision", "model_files", "model_content")
-                             if head.get(k) is not None})
+    cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision", "model_files", "model_content",
+                                                  "model_weights") if head.get(k) is not None})
     if report["kept"]:
         cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(base_file, baseline))
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
@@ -1804,7 +1852,7 @@ def refit(a, targets, reference, reference_name):
     if a.report_only:
         print("\n--report-only: no file written")
     else:
-        Path(a.out).write_text(json.dumps(cal, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_out(a.out, cal)
         print(f"\nwrote {a.out} (calibration file {head['fmt']}, engine {cal['engine']}, refitted from {a.input})")
     summary(small + cert_notes(report, None, targets))
     if a.strict:
@@ -1958,12 +2006,24 @@ def http_context(a):
     c.adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
     c.engine = f"{c.mode} at {base}" + (f" --adapter {c.adapter.split('@')[0]}" if c.adapter else "")
     c.orders = entry.get("orders")  # the server's option orders (servers before this field: unknown)
-    c.kind, c.quant = MODES.get(c.mode, ("", None, False))[:2]
+    c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
+    c.mlx_metal = entry.get("mlx_forward") == "metal" or str(c.mode or "").startswith("mlx.metal")
+    if str(c.mode or "").startswith("llamagraph"):
+        c.kind = "graph"
+        c.quant = c.mode.split(".", 1)[1] if "." in c.mode else entry.get("quant")
+    elif str(c.mode or "").startswith("mlx.metal"):
+        c.kind = "mlx"
+        parts = c.mode.split(".")
+        c.quant = parts[2] if len(parts) >= 3 else entry.get("quant")
+    else:
+        c.kind, c.quant = MODES.get(c.mode, ("", None, False))[:2]
     c.preset = entry.get("vllm_preset")  # --mode vllm: the server's preset (servers before 2.2.1: none)
     md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
     c.files = model_files_id(md, c.kind) if md is not None else None  # (when the cache holds the weights too)
-    c.content = model_content_id(md, c.kind) if md is not None else None  # (a local --model folder: its files)
+    # The serving process owns the weights. Its digest also binds a fit made with --url alone.
+    c.content = entry.get("model_content") or (model_content_id(md, c.kind) if md is not None else None)
+    c.weights = model_weights_id(md, c.kind) if md is not None else None  # (and its tensors)
     c.served = None
     if md is not None:  # the revision and model files the server serves (2.8)
         server_identity(c, entry, a)
@@ -1975,7 +2035,8 @@ def http_context(a):
     # identity to check the compared file against
     identity = (c.model, c.revision, c.adapter) if md is not None else None
     c.baseline, c.base_file, c.base_why = compared(md, c.kind, a.calibration, c.quant, c.orders, a.no_calibration,
-                                                   c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served)
+                                                   c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served,
+                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal)
     return c
 
 
@@ -1988,22 +2049,29 @@ def local_context(a):
     srv = Server(argparse.Namespace(**{**vars(a), "mode": mode, "name": None, "calibration": None,
                                        "no_calibration": True, "log_decisions": None}))
     c = argparse.Namespace(mode=mode, kind=srv.kind, quant=a.quant or MODES[mode][1], fmt=srv.fmt, orders=srv.orders,
-                           preset=getattr(srv.backend, "preset", None))
+                           preset=getattr(srv.backend, "preset", None), llama_graph=getattr(srv, "llama_graph", False),
+                           mlx_metal=getattr(srv, "mlx_metal", False))
     a.layout = srv.layout  # --layout, else the model's basal.json "layout"
     c.model, c.revision = model_identity(a.model, srv.md)
     c.files = model_files_id(srv.md, srv.kind)
     c.content = model_content_id(srv.md, srv.kind)
+    c.weights = model_weights_id(srv.md, srv.kind)
     c.adapter = srv.adapter.identity if srv.adapter else None
     c.baseline, c.base_file, c.base_why = compared(srv.md, srv.kind, a.calibration, c.quant, c.orders,
                                                    a.no_calibration, c.preset, a.layout, srv.adapter,
-                                                   identity=(c.model, c.revision, c.adapter), fmt=c.fmt)
+                                                   identity=(c.model, c.revision, c.adapter), fmt=c.fmt,
+                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
         + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
+        + (" --llama-graph on" if c.llama_graph else "") \
+        + (" --mlx-forward metal" if c.mlx_metal else "") \
         + (f" --adapter {srv.adapter.name}" if srv.adapter else "")
     return srv, c
 
 
 def main(argv=None):
+    from . import cli
+    cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line
     a = parser().parse_args(argv)
     targets, reference, reference_name = options(a)
     if a.from_rows:
@@ -2021,7 +2089,7 @@ def main(argv=None):
             raise SystemExit("no decisions to fit")
         if rows:
             check_keep_engine(check_keep(a.keep_shipped, c.baseline), c.baseline, c.base_file, c.kind, c.quant,
-                              c.preset)
+                              c.preset, getattr(c, "llama_graph", False), getattr(c, "mlx_metal", False))
             cal, report = fit(rows, c.baseline, targets, a.min_per_type, c.fmt, a.min_family, reference, a.min_per_set,
                               a.min_blend, a.conformal, a.keep_shipped)
             cal["gates"]["ece_reference"] = reference_name
@@ -2062,15 +2130,17 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["task_gates"] = task_report
     if a.save_rows and rows:
         head = dict(basal_calibrate_rows=1, fmt=c.fmt, kind=c.kind, quant=c.quant, vllm_preset=c.preset,
+                    llama_graph=getattr(c, "llama_graph", False), mlx_metal=getattr(c, "mlx_metal", False),
                     model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=n_bodies - len(failed),
                     baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
         head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
-                    model_content=c.content,
+                    model_content=c.content, model_weights=c.weights,
                     baseline_why=c.base_why if c.baseline else None)  # (its thresholds left out: the refit too)
-        with open(a.save_rows, "w", encoding="utf-8") as f:
-            for x in [head] + rows:
-                f.write(json.dumps(x, ensure_ascii=False) + "\n")
-    cal["engine"] = engine_name(c.kind, c.quant, c.preset)
+        # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
+        # with the same reason (it wrote the token NaN, which is not JSON)
+        write(a.save_rows, (finite(x) for x in [head] + rows))
+    cal["engine"] = engine_name(c.kind, c.quant, c.preset, getattr(c, "llama_graph", False),
+                                getattr(c, "mlx_metal", False))
     good = clean_rows(rows)[0]
     cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
                             requests=n_bodies - len(failed),
@@ -2085,6 +2155,8 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["fitted_on"]["model_files"] = c.files
     if c.content:  # a local folder: matched by its files, not its name (server.identity_mismatch)
         cal["fitted_on"]["model_content"] = c.content
+    if c.weights:  # ... and by every tensor, which model_content's samples of each file can miss
+        cal["fitted_on"]["model_weights"] = c.weights
     if report and report["kept"]:  # their temperatures and thresholds are the compared file's, not fitted here
         cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(c.base_file, c.baseline))
     if c.adapter:  # basal-serve applies the file only with this adapter (calibration_mismatch)
@@ -2113,7 +2185,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     if a.report_only:
         print("\n--report-only: no file written")
     else:
-        Path(a.out).write_text(json.dumps(cal, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_out(a.out, cal)
         print(f"\nwrote {a.out} (calibration file {c.fmt}, engine {cal['engine']})\n"
               f"  basal-serve --model {a.model or '<model>'} --mode {c.mode}"
               + (f" --adapter {a.adapter}" if getattr(a, "adapter", None) else "") + f" --calibration {a.out}")

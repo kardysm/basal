@@ -57,7 +57,9 @@ Exactly one option; probabilities sum to 1. Up to 255 options (prompt format 2).
 {"type": "noul", "instructions": "Was the item damaged?"}
 → {"type": "noul", "noul": 0.97, "probabilities": {"true": 0.97, "false": 0.03}, "confidence": 0.97}
 ```
-Optional `criteria: {"true": "...", "false": "..."}` words the two answers.
+Optional `criteria: {"true": "...", "false": "..."}` words the two answers. The most probable side is the decision
+`max_error` certifies; `"decision_rule"` (3.0, experimental) adds a fitted rule's `decision`
+([DECISION_RULES.md](DECISION_RULES.md)).
 
 ## score
 ```json
@@ -65,7 +67,10 @@ Optional `criteria: {"true": "...", "false": "..."}` words the two answers.
 → {"type": "score", "score": 1.62, "legend": {"0": "low", "1": "medium", "2": "high"},
    "probabilities": {"0": 0.05, "1": 0.28, "2": 0.67}, "confidence": 0.67}
 ```
-Levels lowest first; `score` is the expected level.
+Levels lowest first. `score` is the expected level, for ranking and averaging. To pick one level, take the most
+probable one in `probabilities`, the decision `max_error` certifies; rounding `score` is not certified.
+`"decision_rule"` (3.0, experimental) adds a fitted rule's `decision`: the most probable level or the rounded expected
+level, whichever was fitted on your data ([DECISION_RULES.md](DECISION_RULES.md)).
 
 ## multi
 ```json
@@ -138,9 +143,14 @@ for another model. Details: [TASKS.md](TASKS.md#compress).
    "fields": {"invoice_number": {"value": "FV/309/02/2026", "start": 15, "end": 29, "confidence": 0.96, ...}, ...}}
 ```
 JSON schema: nested objects, `string`, `number`, `integer`, `boolean`, `enum` / `oneOf` with `const`, arrays of enum
-values. Text fields are two decisions (the line, then the exact span), so values are always exact text of the document
-with character offsets; any field can be `null` (not stated). Not yet: arrays of strings or objects.
-Details: [TASKS.md](TASKS.md#extract).
+values, and (3.0, **experimental**) list fields: arrays of strings, numbers or objects, such as invoice lines. Text
+fields are two decisions (the line, then the exact span), so values are always exact text of the document with
+character offsets; any field can be `null` (not stated). A list field is a yes / no per line (is it an item?), then
+each item's fields over its line. List fields often get the items wrong, and how well they read depends on the model:
+on the project's line-items set (`tests/data/extract_line_items.jsonl`), basal-omni-1.0-mini (8 November 2026) got 11
+of 54 items fully right and the item count right for 7 of 18 lists. Check them on your own documents, and when the
+exact items matter, extract one item at a time or ask explicit questions. Details: [TASKS.md](TASKS.md#extract),
+[list fields](TASKS.md#list-fields-line-items-30).
 
 ## rank
 ```json

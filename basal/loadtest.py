@@ -21,14 +21,18 @@ import httpx
 from . import synth
 from .bench import DEFAULT_QUESTIONS, questions_or_exit
 from .cli import add_api_key, headers, refused
+from .jsonl import finite, write_json
 
 
 def body(q, early_exit=None, questions=1):
-    """One request: the item's question, or (questions > 1) that many fixed questions over the item's state (SOAM)."""
+    """One request: the item's question, or (questions > 1) that many fixed questions over the item's state (SOAM);
+    past the 5 fixed ones they repeat, numbered ("... (2)"), so every question of a request has its own text."""
     if questions > 1:
         from .identity import QUESTIONS
         from .prompt import lang_of
-        qs = QUESTIONS[lang_of(q["state"])][:questions]
+        bank = QUESTIONS[lang_of(q["state"])]
+        qs = [(t if i < len(bank) else f"{t} ({i // len(bank) + 1})", o)
+              for i, (t, o) in ((i, bank[i % len(bank)]) for i in range(questions))]
     else:
         qs = [(q["question"], q["options"])]
     b = {"state": q["state"], "questions": {
@@ -96,13 +100,18 @@ async def run(a):
     ok = sorted(x for x, s in res if s == 200)  # p95: the nearest rank, ceil(0.95 n)-th smallest (as basal-bench)
     out = dict(url=a.url, p50_ms=statistics.median(lat) * 1000, p95_ms=lat[math.ceil(0.95 * len(lat)) - 1] * 1000,
                concurrency=a.concurrency, decisions_per_s=len(ok) / wall, errors=len(res) - len(ok))
+    out.update(sequential_p50_ms=out["p50_ms"], sequential_p95_ms=out["p95_ms"],
+               concurrent_p50_ms=statistics.median(ok) * 1000 if ok else None,
+               concurrent_p95_ms=ok[math.ceil(.95 * len(ok)) - 1] * 1000 if ok else None,
+               concurrent_p99_ms=ok[math.ceil(.99 * len(ok)) - 1] * 1000 if ok else None,
+               requests_per_s=len(ok) / wall)
     if a.questions_per_request > 1:  # a request is several decisions; the rates above count requests
         out.update(questions_per_request=a.questions_per_request,
                    questions_per_s=len(ok) * a.questions_per_request / wall)
     print(json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in out.items()}))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
+        write_json(a.out, finite(out), indent=1)  # whole or not at all; a rate without a value: null
 
 
 async def determinism(a, bodies):
@@ -137,7 +146,7 @@ async def determinism(a, bodies):
     print(json.dumps(out))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
+        write_json(a.out, finite(out), indent=1)
 
 
 def main():
@@ -151,8 +160,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0,
                     help="--synthetic: the items' seed (a repeated run with another seed asks states that a server "
                          "with a prefix cache has not seen)")
-    ap.add_argument("--questions-per-request", dest="questions_per_request", type=int, default=1, choices=range(1, 6),
-                    help="2-5: that many fixed questions over each item's state in one request (SOAM)")
+    ap.add_argument("--questions-per-request", dest="questions_per_request", type=int, default=1,
+                    choices=range(1, 65), metavar="1-64",
+                    help="2-64: that many fixed questions over each item's state in one request (SOAM; past 5 the "
+                         "fixed questions repeat, numbered)")
     ap.add_argument("--n-seq", dest="n_seq", type=int, default=200)
     ap.add_argument("--n-conc", dest="n_conc", type=nonnegative, default=1000)
     ap.add_argument("--concurrency", type=int, default=32)

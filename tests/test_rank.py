@@ -40,10 +40,10 @@ def server(weight):
     srv.calls = []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         if not any(rank.is_rank(q) for q in body["questions"].values()):
             srv.calls.append(body)
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     return srv
 
@@ -167,18 +167,105 @@ def test_rank_chunk_zero_keeps_one_shared_context_within_max_prompt():
     assert [len(b["questions"]) for b in srv.calls] == [120]
 
 
+@pytest.mark.parametrize("shared,sizes", [(3000, [50, 50, 20]), (10000, [120])])
+def test_rank_chunk_zero_reads_one_shared_context_up_to_shared_tokens(monkeypatch, shared, sizes):
+    """One shared context (chunk 0) only while its state has at most SHARED_TOKENS tokens: every question of the
+    request reads the whole state, so past that size requests of 50 answer the same list several times faster (a
+    one-way model in --mode fast). The 120 candidates here are ~4,600 tokens (the stand-in's tokenizer: a token per
+    character), within the context and --max-prompt-mb."""
+    monkeypatch.setattr(rank, "SHARED_TOKENS", shared)
+    srv = server(lambda t: 1.0)
+    srv.context, srv.max_prompt = (20000, "the model's context"), 4 * 2**20
+    out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0,
+                                                       "candidates": CANDS}}})
+    assert [len(b["questions"]) for b in srv.calls] == sizes and len(out["answers"]["r"]["ranking"]) == 120
+
+
+@pytest.mark.parametrize("chunk,sizes", [(0, [50, 50, 20]), (None, [50, 50, 20]), (80, [80, 40]), (120, [120])])
+def test_rank_on_a_dual_model_never_reads_one_shared_context(chunk, sizes):
+    """A dual model reads a request of several questions in header groups of at most 4, each re-reading the whole
+    state (its trained reading), so one shared context of a long list costs a read of it per 4 candidates: chunk 0
+    reads requests of 50 there (as the default does), a chunk the client sets is kept. One-way models: the tests
+    above (chunk 0 within the context and --max-prompt-mb: one request)."""
+    srv = server(lambda t: 1.0)
+    srv.context, srv.dual = (20000, "the model's context"), True
+    srv.prefix_layout = "canonical"  # (the stand-in's prompts stay readable by relevance(); rank reads srv.dual)
+    q = {"type": "rank", "instructions": INSTR, "top": 0, "candidates": CANDS}
+    if chunk is not None:
+        q["chunk"] = chunk
+    out = run(srv, {"state": "Q?", "questions": {"r": q}})
+    assert [len(b["questions"]) for b in srv.calls] == sizes and len(out["answers"]["r"]["ranking"]) == 120
+
+
 def test_rank_in_flight_counts_its_requests():
     srv = server(lambda t: 1.0)
     seen = []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         seen.append((srv.in_flight, srv.queued))
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 2, "chunk": 2,
                                                  "candidates": ["a", "b", "c", "d"]}}})
     assert srv.in_flight == 0 and all(f >= q for f, q in seen) and max(f for f, _ in seen) >= 2
+
+
+@pytest.mark.parametrize("cap, most", [(None, rank.PARALLEL), (8, 4)])
+def test_rank_runs_a_bounded_number_of_its_requests_at_once(cap, most):
+    """A list in small chunks (600 requests at chunk 1) has at most PARALLEL requests in flight, and at most half of
+    --max-requests: started all at once, they filled the cap and every other client got 503 until the list was done."""
+    srv = server(lambda t: 1.0)
+    if cap:
+        srv.max_requests = cap
+    seen, refused = [], []
+    decide = srv.decide
+
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
+        if not any(rank.is_rank(q) for q in body["questions"].values()):
+            seen.append(srv.in_flight)
+            try:
+                srv.overloaded()  # (as another client's request is admitted)
+            except Exception as e:  # noqa: BLE001
+                refused.append(e)
+        return await decide(body, **kw)
+    srv.decide = spy
+    out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 1,
+                                                       "candidates": [f"c{i}" for i in range(600)]}}})
+    assert len(seen) == 600 and max(seen) == most and not refused and srv.in_flight == 0
+    assert len(out["answers"]["r"]["ranking"]) == 600 and out["answers"]["r"]["requests"] == 600
+
+
+def test_rank_questions_of_one_request_share_the_bound():
+    """Three rank questions of 200 requests each: PARALLEL in flight for the request, not for each question (three
+    times as many would fill --max-requests again)."""
+    srv = server(lambda t: 1.0)
+    seen = []
+    decide = srv.decide
+
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
+        if not any(rank.is_rank(q) for q in body["questions"].values()):
+            seen.append(srv.in_flight)
+        return await decide(body, **kw)
+    srv.decide = spy
+    q = {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 1, "candidates": [f"c{i}" for i in range(200)]}
+    out = run(srv, {"state": "Q?", "questions": {"a": q, "b": q, "c": q}})
+    assert len(seen) == 600 and max(seen) == rank.PARALLEL and srv.in_flight == 0
+    assert all(len(out["answers"][k]["ranking"]) == 200 for k in "abc")
+
+
+def test_rank_chunk_zero_falls_back_to_requests_of_50_beyond_max_branches():
+    """A list that fits the context and --max-prompt-mb but has more candidates (a question each) than --max-branches:
+    answered in requests of 50, not sent as one request that the server then refuses."""
+    q = {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0, "candidates": CANDS}
+    srv = server(lambda t: 1.0)
+    srv.max_branches = 119
+    out = run(srv, {"state": "Q?", "questions": {"r": q}})
+    assert [len(b["questions"]) for b in srv.calls] == [50, 50, 20] and out["answers"]["r"]["candidates"] == 120
+    srv = server(lambda t: 1.0)
+    srv.max_branches = 120
+    run(srv, {"state": "Q?", "questions": {"r": q}})
+    assert [len(b["questions"]) for b in srv.calls] == [120]
 
 
 @pytest.mark.parametrize("others", [False, True])
@@ -190,16 +277,16 @@ def test_a_failed_rank_request_cancels_its_other_requests(others):
     started, finished = [], []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         if any(rank.is_rank(q) for q in body["questions"].values()):
-            return await decide(body)
+            return await decide(body, **kw)
         i = len(started)
         started.append(i)
         if i == 0:
             raise RequestError("the first chunk is longer than the context")
         await asyncio.sleep(0.3)  # (a long preparation)
         finished.append(i)
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     body = {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 2,
                                                "candidates": list("abcdefgh")}}}

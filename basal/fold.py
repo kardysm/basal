@@ -1,0 +1,206 @@
+"""basal-fold-temperature: fold a calibrated temperature into a checkpoint, so engines that read the model's logits as
+they are (vLLM, SGLang, llama.cpp / GGUF, transformers) return probabilities calibrated at that temperature.
+
+basal reads a question from the logits of its option codes: z = c tanh(x / c) with x = W h (the head W over the final
+norm's output h, c the final logit soft cap; z = x without one), and calibrates p = softmax(z / T). Scaling the final
+norm's scale by 1 / T scales h and x by 1 / T, and a soft cap of c / T then gives (c / T) tanh((x / T) / (c / T)) =
+z / T: the folded model's code logits are the calibrated ones, exactly up to the rounding of the norm weight in its
+dtype. The norm's scale is its weight w in Llama and Gemma 4 (w / T is written) and 1 + w in Qwen3.5 ((1 + w) / T - 1
+is written); other decoders are refused (NORMS). One temperature is folded (a model has one head): by default the choice type's (its 2-10 option bucket where the
+calibration has one), or --type / --bucket / --temperature. The folded model's CALIBRATION files keep every other
+temperature as its ratio to the folded one, so basal-serve serves the same probabilities from the folded model with one
+option order (with two orders the mean of the two orders' probabilities is taken after the folded temperature instead of
+before the type's). Thresholds carry forward for a known single order. Other policies need recertification.
+
+    basal-fold-temperature --model Remek/basal-omni-1.0-mini --out mini-folded
+    basal-fold-temperature --model ./model --out ./model-T --type noul
+"""
+import argparse
+import json
+import math
+import shutil
+from pathlib import Path
+
+CALIBRATIONS = "CALIBRATION*.json"
+# the final norm's scale per decoder (config.json model_type, a multimodal config's text_config): "scale" multiplies by
+# the weight (transformers' LlamaRMSNorm, Gemma4RMSNorm), "offset" by 1 + weight (Qwen3_5RMSNorm). A decoder not here
+# is refused rather than folded by a guess: dividing an offset norm's weight by T gives other probabilities
+NORMS = {"llama": "scale", "gemma4": "scale", "gemma4_text": "scale", "qwen3_5": "offset", "qwen3_5_text": "offset"}
+# the question types basal-serve asks a temperature for (server.temperature; act and tool questions take their base
+# type, multi noul's): a type a calibration leaves out takes 1, which a folded file must give as 1 / T
+TEMPERATURE_TYPES = ("choice", "noul", "score")
+
+
+def norm_name(names):
+    """The final norm's tensor among a checkpoint's tensor names: the one norm weight outside the decoder layers and the
+    vision / audio towers (Gemma 4: model.language_model.norm.weight; Llama: model.norm.weight)."""
+    skip = ("layers.", "vision", "audio", "embed", "lm_head")
+    cands = [n for n in names if (n == "norm.weight" or n.endswith(".norm.weight")) and not any(s in n for s in skip)]
+    if len(cands) != 1:
+        raise SystemExit(f"cannot find the final norm: {len(cands)} candidates ({', '.join(sorted(cands)[:5])})")
+    return cands[0]
+
+
+def text_config(cfg):
+    """The decoder's part of config.json (Gemma 4 multimodal: text_config) as a dict that is part of cfg."""
+    return cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else cfg
+
+
+def norm_kind(cfg):
+    """How the decoder's final norm applies its weight (NORMS: "scale" or "offset"); SystemExit for a decoder whose
+    norm folding does not know."""
+    types = [text_config(cfg).get("model_type"), cfg.get("model_type")]
+    kind = next((NORMS[t] for t in types if t in NORMS), None)
+    if kind is None:
+        raise SystemExit(f"basal-fold-temperature: config.json model_type {types[0] or types[1]!r}: folding is "
+                         f"implemented for Llama, Gemma 4 and Qwen3.5 checkpoints ({', '.join(sorted(NORMS))}), whose "
+                         "final norms it knows; another decoder's norm may apply its weight otherwise")
+    return kind
+
+
+def folded_norm(w, T, kind):
+    """The final norm's weight w with T folded in, in w's dtype (computed in float64): the norm's scale divided by T,
+    so w / T for a "scale" norm and (1 + w) / T - 1 for an "offset" one (whose scale is 1 + w)."""
+    import torch
+    w64 = w.to(torch.float64)
+    return (w64 / T if kind == "scale" else (1 + w64) / T - 1).to(w.dtype)
+
+
+def pick(cal, q_type="choice", bucket=None):
+    """The temperature to fold: the type's bucket temperature (default "2-10" where there is one), else its type
+    temperature, else 1."""
+    per_bucket = (cal.get("temperature_per_bucket") or {}).get(q_type) or {}
+    b = bucket or ("2-10" if "2-10" in per_bucket else None)
+    if b is not None and b in per_bucket:
+        return float(per_bucket[b])
+    if bucket is not None:
+        raise SystemExit(f"--bucket {bucket}: the calibration has no {q_type} temperature for it")
+    return float((cal.get("temperature_per_prim") or {}).get(q_type, 1.0))
+
+
+def rescaled(cal, T, out_dir=None, content=None, weights=None):
+    """A calibration file for the folded model: every temperature divided by T (the folded part), the rest kept. A
+    type without a temperature took 1, so it gets 1 / T, named in temperature_defaulted (a temperature nobody fitted,
+    which server.fitted_temperatures does not count). A basal-calibrate file names the folded model in fitted_on: its
+    folder, and `content` / `weights`, the folded folder's own model_content and model_weights (server.model_content_id,
+    model_weights_id), so the file holds for the folded files (--strict-calibration); the source's identity (revision,
+    model_files, model_content, model_weights) is kept apart as folded_from_identity, its name as folded_from."""
+    out = json.loads(json.dumps(cal))
+    fitted = cal.get("fitted_on")
+    if isinstance(fitted, dict) and fitted.get("model") and out_dir is not None:
+        origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
+        ids = ("revision", "model_files", "model_content", "model_weights")
+        fo = dict({k: v for k, v in fitted.items() if k not in ids}, model=Path(out_dir).resolve().name,
+                  folded_from=f"{origin}/T={T:g}")
+        source = {k: fitted[k] for k in ids if fitted.get(k)}
+        if source:
+            fo["folded_from_identity"] = source
+        if content:
+            fo["model_content"] = content
+        if weights:
+            fo["model_weights"] = weights
+        out["fitted_on"] = fo
+    prim = dict(cal.get("temperature_per_prim") or {})
+    defaulted = sorted(set(cal.get("temperature_defaulted") or ()) | {t for t in TEMPERATURE_TYPES if t not in prim})
+    prim.update({t: 1.0 for t in TEMPERATURE_TYPES if t not in prim})
+    out["temperature_per_prim"] = {t: float(v) / T for t, v in prim.items()}
+    if defaulted:
+        out["temperature_defaulted"] = defaulted
+    out["temperature_per_bucket"] = {t: {b: float(v) / T for b, v in bs.items()}
+                                     for t, bs in (cal.get("temperature_per_bucket") or {}).items()}
+    from .server import UNVALIDATED_OUT, calibration_orders
+    if T != 1.0 and calibration_orders(cal) != 1:
+        removed = [key for key in UNVALIDATED_OUT if key in out]
+        for key in removed:
+            del out[key]
+        if removed:
+            out["recertification_required"] = {"reason": "temperature folded before averaging option orders",
+                                               "orders": calibration_orders(cal), "removed": removed}
+    out["temperature_folded"] = float(T) * float(cal.get("temperature_folded", 1.0))
+    return out
+
+
+def fold_checkpoint(md, out, T):
+    """Write checkpoint md with temperature T folded in to `out` (a new or empty directory): the final norm's scale
+    divided by T (folded_norm, in the weight's dtype) in the safetensors file that holds it, every other tensor and file
+    as it is, config.json with the soft cap divided by T, basal.json with "temperature_folded". A decoder whose norm
+    folding does not know (norm_kind) is refused before anything is written. -> (norm tensor name, soft cap before or
+    None, norm kind)."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    md, out = Path(md), Path(out)
+    cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
+    kind = norm_kind(cfg)
+    files = sorted(md.glob("*.safetensors"))
+    where = {}
+    for f in files:
+        with safe_open(f, "pt") as st:
+            for name in st.keys():
+                where[name] = f
+    name = norm_name(list(where))
+    out.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        if f != where[name]:
+            shutil.copyfile(f, out / f.name)
+            continue
+        with safe_open(f, "pt") as st:
+            meta = st.metadata()
+            tensors = {n: st.get_tensor(n) for n in st.keys()}
+        tensors[name] = folded_norm(tensors[name], T, kind)
+        save_file(tensors, str(out / f.name), metadata=meta)
+        del tensors
+    for f in sorted(md.iterdir()):
+        if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in (
+                "config.json", "basal.json"):
+            shutil.copy2(f, out / f.name)
+    tc = text_config(cfg)
+    cap = tc.get("final_logit_softcapping")
+    for c in {id(tc): tc, id(cfg): cfg}.values():  # (a multimodal config may repeat it at the top)
+        if c.get("final_logit_softcapping"):
+            c["final_logit_softcapping"] = float(c["final_logit_softcapping"]) / T
+    (out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    bj = md / "basal.json"
+    meta = json.loads(bj.read_text(encoding="utf-8")) if bj.exists() else {}
+    meta["temperature_folded"] = float(T) * float(meta.get("temperature_folded", 1.0))
+    (out / "basal.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return name, cap, kind
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
+    ap.add_argument("--model", required=True, help="model directory or Hugging Face repo id")
+    ap.add_argument("--revision", default=None)
+    ap.add_argument("--out", required=True, help="output directory (new or empty)")
+    ap.add_argument("--calibration", default=None, help="the calibration file to fold from (default: the model's "
+                                                        "CALIBRATION.json)")
+    ap.add_argument("--type", dest="q_type", default="choice", help="the question type whose temperature is folded")
+    ap.add_argument("--bucket", default=None, help="its option-count bucket (default 2-10 where the file has one)")
+    ap.add_argument("--temperature", type=float, default=None, help="fold this temperature instead")
+    a = ap.parse_args(argv)
+    out = Path(a.out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise SystemExit(f"--out {out}: exists and is not an empty directory")
+    from .adapter import check_space
+    from .engine import resolve
+    md = Path(resolve(a.model, a.revision))
+    calp = Path(a.calibration) if a.calibration else md / "CALIBRATION.json"
+    cal = json.loads(calp.read_text(encoding="utf-8")) if calp.exists() else {}
+    T = a.temperature if a.temperature is not None else pick(cal, a.q_type, a.bucket)
+    if not (T > 0 and math.isfinite(T)):
+        raise SystemExit(f"temperature {T}: give a positive number")
+    check_space(md, out, f"--out {out}: the folded checkpoint has the size of the model's weights")
+    name, cap, kind = fold_checkpoint(md, out, T)
+    from .server import model_content_id, model_weights_id
+    content = model_content_id(out)  # (the folded folder's files; its CALIBRATION files are none of them)
+    weights = model_weights_id(out)
+    for f in sorted(md.glob(CALIBRATIONS)):
+        c = json.loads(f.read_text(encoding="utf-8"))
+        folded = rescaled(c, T, out, content, weights)
+        (out / f.name).write_text(json.dumps(folded, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    form = f"{name} / T" if kind == "scale" else f"(1 + {name}) / T - 1"
+    print(f"basal-fold-temperature: T = {T:g} folded into {out} ({form}"
+          + (f", soft cap {cap:g} -> {cap / T:g}" if cap else ", no soft cap") + ")")
+
+
+if __name__ == "__main__":
+    main()

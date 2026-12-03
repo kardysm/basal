@@ -188,6 +188,32 @@ def test_bridge_forwards_over_http_and_reports_errors():
     assert r.is_error and "422" in r.content[0].text and "unknown question type: guess" in r.content[0].text
 
 
+def test_a_bridge_timeout_tells_the_agent_what_happened():
+    """str() of httpx's timeouts is empty: past basal-mcp --timeout the agent saw "Error executing tool decide: " and
+    nothing to act on. Now the server, the time and the flag; a connection error names its type."""
+    def silent(request):
+        raise httpx.ReadTimeout("", request=request)
+
+    decide = mcp_server.remote("http://basal:8000", timeout=0.5, transport=httpx.MockTransport(silent))
+    r = call(mcp_server.build(decide), "decide", {"state": "s", "question": "q?", "type": "noul"})
+    assert r.is_error and r.content[0].text.endswith(
+        "the basal server at http://basal:8000 did not answer within 0.5 s (basal-mcp --timeout; ReadTimeout)")
+
+    def refused(request):
+        raise httpx.ConnectError("All connection attempts failed", request=request)
+
+    decide = mcp_server.remote("http://basal:8000", transport=httpx.MockTransport(refused))
+    r = call(mcp_server.build(decide), "decide", {"state": "s", "question": "q?", "type": "noul"})
+    assert r.is_error and r.content[0].text.endswith(
+        "the basal server at http://basal:8000: ConnectError: All connection attempts failed")
+
+    async def mute(body):
+        raise RuntimeError()
+
+    r = call(mcp_server.build(mute), "decide", {"state": "s", "question": "q?", "type": "noul"})
+    assert r.is_error and r.content[0].text.endswith(": RuntimeError")  # (an exception without a message: its type)
+
+
 def test_bridge_model_option_names_the_model_in_every_request():
     seen = []
 
@@ -213,7 +239,7 @@ def test_bridge_model_flag_configures_remote(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["basal-mcp", "--model", "Remek/m"])
     monkeypatch.setattr(mcp_server, "available", lambda: None)
     monkeypatch.setattr(mcp_server, "remote", remote)
-    monkeypatch.setattr(mcp_server, "build", lambda decide, model: Bridge())
+    monkeypatch.setattr(mcp_server, "build", lambda decide, model, **kw: Bridge())
     monkeypatch.setattr(mcp_server, "serve_stdio", lambda server: server.run("stdio"))
     mcp_server.main()
     assert captured == {"remote": ("http://127.0.0.1:8000", 60.0, "Remek/m"), "transport": "stdio"}
@@ -257,7 +283,7 @@ def test_bridge_cli_api_key_uses_bearer_header(monkeypatch):
         assert api_key == "secret"
         return "m"
     monkeypatch.setattr(mcp_server, "model_name", model_name)
-    monkeypatch.setattr(mcp_server, "build", lambda decide, model: Runner(decide))
+    monkeypatch.setattr(mcp_server, "build", lambda decide, model, **kw: Runner(decide))
     monkeypatch.setattr(mcp_server, "serve_stdio", lambda server: server.run("stdio"))
     mcp_server.main()
     assert seen == ["Bearer secret"]
@@ -267,7 +293,7 @@ def test_mcp_without_the_package_fails_before_model_loading(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["basal-serve", "--mode", "eager", "--mcp", "on"])
     monkeypatch.setattr(mcp_server, "available", lambda: mcp_server.INSTALL)
     monkeypatch.setattr(server_module, "resolve", lambda *_, **__: pytest.fail("must reject before loading a model"))
-    with pytest.raises(SystemExit, match=r"basal\[mcp\]"):
+    with pytest.raises(SystemExit, match=r"basal-engine\[mcp\]"):
         server_module.main()
 
 

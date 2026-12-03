@@ -6,6 +6,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from basal.server import LaneGate
 from tests.test_server import FakeServer
 
@@ -161,7 +163,26 @@ def test_the_long_lane_is_on_by_default_where_it_applies():
     assert long_lane_auto_off("graph", parser().parse_args(["--long-lane-gdn", "on"]), gdn=True) is None
 
 
-LONG = {"state": "Long state, a document. " * 30, "questions": {"q": Q, "r": dict(Q, instructions="And?")}}
+@pytest.mark.parametrize("args, gdn, kind, note", [
+    ([], True, "graph", " no long lane (a Qwen3.5 model without --long-lane-gdn on)"),
+    (["--long-lane-gdn", "on"], True, "graph", ""),
+    (["--deterministic"], False, "graph", " no long lane (--deterministic: answers independent of load)"),
+    ([], False, "graph", ""),
+    ([], False, "eager", ""),  # (no long lane in any engine but the CUDA graph engine: nothing to say)
+    (["--long-lane", "off"], True, "graph", ""),
+])
+def test_the_ready_line_says_why_the_graph_engine_has_no_long_lane(args, gdn, kind, note):
+    """The ready line names a long lane that --long-lane auto (the default) or eager left out of the CUDA graph engine
+    and why: a Qwen3.5 model's default (--long-lane-gdn off) gave no long lane without a word."""
+    from basal.server import Server, long_lane_note, parser
+    srv = object.__new__(Server)
+    srv.two_way, srv.gdn_graph = None, gdn
+    srv.long_lane_setup(kind, parser().parse_args(args))
+    assert long_lane_note(srv) == note
+    assert (srv.long_tokens is None) == (note != "" or kind != "graph" or "off" in args)
+
+
+LONG ={"state": "Long state, a document. " * 30, "questions": {"q": Q, "r": dict(Q, instructions="And?")}}
 SHORT = {"state": "Short.", "questions": {"q": Q}}
 
 
@@ -169,7 +190,7 @@ class Timed:
     """An engine whose calls take time as a GPU's would: a long prompt 0.4 s in the main lane's call (which nothing
     interrupts), and eight layers of 0.05 s in the long lane's (between them it gives the GPU to the main lane). The
     long lane answers other probabilities (of the prompt with one token more), so an answer shows the lane it came
-    from; fail: its calls raise."""
+    from; fail: its calls raise ("oom": out of GPU memory, as CUDA says it)."""
     policies, state_cache = {}, None
 
     def __init__(self, long_tokens, fail=False):
@@ -182,6 +203,8 @@ class Timed:
 
     def run_long(self, groups, policy=None, between=None):
         self.calls["long"] += 1
+        if self.fail == "oom":
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.34 GiB. GPU 0 has a total capacity of 79.18 GiB")
         if self.fail:
             raise RuntimeError("a kernel the long lane has no build of")
         for i in range(8):
@@ -191,13 +214,13 @@ class Timed:
 
 
 def lane_server(mode, fail=False):
-    """basal-serve's queue, worker and long lane over Timed: --long-lane auto, on or off (the long lane as Server sets
-    it up for that mode)."""
+    """basal-serve's queue, worker and long lane over Timed: --long-lane auto, eager, on or off (the long lane as Server
+    sets it up for that mode; Timed has no graphs, so auto's long requests never fit them there)."""
     from tests.test_http_status import AppServer
     srv = AppServer(Timed(600, fail))  # (SHORT: 307 prompt tokens, LONG: 1,021)
     if mode != "off":
         srv.long_lane(600, 0.0, cuda=False)
-        srv.long_auto = mode == "auto"
+        srv.long_auto, srv.long_fits_main = mode in ("auto", "eager"), mode == "auto"
     return srv
 
 
@@ -304,6 +327,34 @@ def test_a_failing_long_lane_of_the_default_leaves_its_requests_to_the_main_lane
     assert asyncio.run(serving(on, go_on)) == "a kernel the long lane has no build of"
 
 
+def test_a_long_lane_out_of_memory_leaves_its_requests_to_the_main_lane(capsys):
+    """The long lane out of GPU memory (Gemma 4 31B, a 33k-token state beside other requests on an 80 GB H100): its
+    requests are answered by the main lane, which computes such a state in chunks, instead of 503 (as every such
+    request got); the long lane stays on (the next long request takes it again), and the first time is logged once.
+    With --long-lane on too."""
+    for mode in ("auto", "on"):
+        srv = lane_server(mode, fail="oom")
+
+        async def contended(body):
+            first = asyncio.create_task(srv.serve(SHORT))
+            while srv.clients < 1:
+                await asyncio.sleep(0.001)
+            out = await srv.serve(body)
+            await first
+            return out
+
+        async def go():
+            return [await contended(LONG), await contended(LONG)]
+
+        outs = asyncio.run(serving(srv, go))
+        off = sequential(lane_server("off"), [LONG])[0]
+        assert all(o["answers"] == off["answers"] for o in outs), mode
+        assert srv.backend.calls["long"] == 2 and not srv.long_failed and srv.long_ooms == 2, mode
+        assert srv.load() == {"running": 0, "queued": 0}
+        err = capsys.readouterr().err
+        assert err.count("the long lane ran out of GPU memory") == 1 and "Traceback" not in err, mode
+
+
 # -- GET /health and /metrics by lane (2.8) ----------------------------------------------------------------------------
 async def until(cond, seconds=5):
     for _ in range(int(seconds * 200)):
@@ -387,3 +438,50 @@ def test_the_lane_counts_come_back_to_zero_when_a_long_request_is_cancelled():
 
     assert asyncio.run(serving(srv, go)) == {"status": "ok", "running": 0, "queued": 0,
                                              "long": {"running": 0, "queued": 0}}
+
+
+def test_auto_keeps_a_long_request_that_fits_the_graphs_in_the_main_lane_while_no_short_one_waits():
+    """--long-lane auto (3.0), with another request in flight: a long request within the main lane's longest plain
+    graph goes to the main lane when no short request waits there, to the long lane when one does; beyond the graphs
+    always to the long lane. eager (2.8's auto): every long request to the long lane; alone on the server: the main
+    lane (both). In 2.8 every long request took the long lane, one engine call at a time and uncompiled, while the main
+    lane sat idle (8 clients: half the decisions per second of one)."""
+    from basal.server import parser
+
+    async def go():
+        srv = lane_server("auto")  # (long: more than 600 prompt tokens)
+        srv.backend.PLAIN_LENS = [64, 1024]
+        srv.clients = 2
+        seen = [srv.lane_of([], [900], None), srv.lane_of([], [2000], None)]
+        await srv.queue.put(([[0] * 300], [[1]], None, None, None))  # a short request waits in the main queue
+        seen += [srv.lane_of([], [900], None), srv.lane_of([], [2000], None)]
+        srv.queue.get_nowait()
+        srv.long_fits_main = False  # eager
+        seen.append(srv.lane_of([], [900], None))
+        srv.clients = 1  # alone on the server
+        seen.append(srv.lane_of([], [900], None))
+        return seen
+    assert asyncio.run(go()) == ["main", "long", "long", "long", "long", "main"]
+    assert parser().parse_args(["--long-lane", "eager"]).long_lane == "eager"
+
+
+def test_the_scheduler_takes_at_most_4096_long_tokens_per_call():
+    """--scheduler (on with --long-lane auto and off): long requests join a main-lane call up to 4,096 of their prompt
+    tokens (at least one), so a short request waits behind at most that much long work; 8,192 before 3.0."""
+    from basal.server import Server
+    from tests.test_http_status import AppServer
+    assert Server.SCHED_CALL_TOKENS == 4096
+    srv = AppServer(Timed(600))
+    srv.backlog, srv.sched_tokens, srv.sched_rate = [], 600, 1 / 30000
+    entry = (lambda n: ([[0] * n], [[1]], None, None, None))
+    a, b, short = entry(3000), entry(3000), entry(100)
+    call = srv.schedule([a, b, short])
+    assert call == [short, a] and [x[0] for x in srv.backlog] == [b]
+    assert srv.schedule([]) == [b] and not srv.backlog
+
+
+def test_short_backend_result_settles_long_request():
+    srv = LaneServer(probs)
+    srv.backend.run_long = lambda *args, **kwargs: []
+    with pytest.raises(RuntimeError, match="returned 0"):
+        asyncio.run(asyncio.wait_for(srv._run({"state": "Long state. " * 80, "questions": {"q": Q}}), 2))

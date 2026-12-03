@@ -50,6 +50,22 @@ Off by default (the replicas' answers then pass through untouched):
                                           arabic, hebrew, cjk) go to those replicas instead
   --max-body-mb MB                        a request body over MB MiB (256, basal-serve's default) answers 413 before
                                           the router reads it whole
+  --max-requests N                        decision requests in flight at the router at once (1,024 per replica of
+                                          --replicas / --gpus by default, basal-serve's own cap for each); one beyond
+                                          them answers 503 (code OVERLOADED, Retry-After: 1) before its body is read
+  --api-keys PATH                         the router checks a client's key itself (basal-serve's key file): 401
+                                          before anything else, every route but GET /health needs a key, and the key
+                                          still goes on to the replicas
+  --max-requests-per-key N                with --api-keys: one key's requests in flight at once (default: no cap of
+                                          its own); one beyond them answers 503 OVERLOADED, so a key cannot take every
+                                          place of --max-requests
+  --state-holders on                      a state's later requests go to the least loaded replica that answered it,
+                                          within --load-factor (a state passed on once along the ring is no longer a
+                                          state-cache miss each time)
+  --prefix-affinity on                    a state that begins with one answered before (a growing agent trace or chat,
+                                          an edited document) goes to the replica that answered it, within
+                                          --load-factor: its state cache holds the beginning. Both options key a list
+                                          or object state by its JSON text, and remember only states answered (200)
   --replica-timeout S                     a call to a replica that has not answered in S seconds ends: the client
                                           gets 504 (a cascade level or a blend model that times out leaves the
                                           previous answers, as one that is down). Off: no deadline, as a long rank
@@ -70,7 +86,7 @@ gate it now passes is asked of the first replica and goes through the same level
 GET /health: 200 when a replica of --replicas / --gpus (the pool of ordinary requests) is ready, else 503 (the ready
 replicas of every pool in its "pools"); /metrics: per replica in flight, requests routed by
 state / by load, failures, readiness, answers per cascade level, blended answers, fallback calls by result
-(Prometheus); /v1/models: the first ready replica's of that pool. --ui on: GET /ui, one live page of the router and every replica
+(Prometheus); /v1/models and /v1/capabilities: the first ready replica's of that pool. --ui on: GET /ui, one live page of the router and every replica
 (each replica's own panels when it runs with --ui on); GET /ui/state, its JSON.
 
 Request ids: the client's X-Request-Id (or a req_<hex> the router makes when it has none or an invalid one) goes to
@@ -79,7 +95,9 @@ name one request alike.
 
 API keys: a client's Authorization / X-API-Key header is passed on, as it came, to every replica its request reaches
 (--replicas, --escalate, --blend, --route; never to --fallback), so replicas started with --api-keys (the same key file
-on each) check it as if called directly. The router checks no key itself: its /health and /metrics stay open.
+on each) check it as if called directly. Without --api-keys of its own the router checks no key: its /health and
+/metrics stay open. With it, the router answers 401 to a missing or unknown key before it reads the request, as
+basal-serve does (GET /health stays open; GET /v1/keys needs an admin key).
 
 POST /v1/decisions (OpenAI's Decisions API) goes to a replica of --replicas / --gpus routed by its input, and its
 response comes back as the replica gave it: the cascade, blend and fallback apply to /v1/systemone and /v1/basal.
@@ -102,13 +120,111 @@ import sys
 import time
 
 from .metrics import prometheus
-from .request import MAX_BODY_BYTES, limit_body, named_options, parse_body, text_of
+from .request import (MAX_BODY_BYTES, RequestError, error_object, is_multipart, limit_body, named_options, parse_body,
+                      read_multipart, text_of)
+from .trace import _f as fmt, routed, skipped as skip_trace
 
 LOAD_FACTOR = 1.25
 VNODES = 64
+# --prefix-affinity (3.0): a state that begins with one answered before goes to the replica that answered it (its state
+# cache holds that beginning, so a growing agent trace computes only its new tokens there). The routing key is read in
+# BLOCK-character blocks, each hash chained to the ones before, so one block's hash stands for the whole beginning up to
+# it; at most KEY_BLOCKS blocks of a key are hashed (its first MiB: the work per request is bounded) and at most
+# KEY_ENTRIES of them recorded (blocks 1, 2, 4, 8, ... and the last), MAX_BLOCKS entries per pool, the least recently
+# used dropped first
+BLOCK = 256
+KEY_BLOCKS = 4096
+MAX_BLOCKS = 1 << 18
+# --state-holders (3.0): per pool, the replicas that answered a state (HOLDERS states, the least recently used dropped
+# first); its later requests go to the least loaded of them within the load bound
+HOLDERS = 65536
+ROUTED = ("state", "load")  # how a request was routed (/metrics, the page); "held" and "prefix" with their options
 POLL_S = 2.0
 CONNECT_S = 10.0  # connecting to a replica (TCP): an unreachable host fails the call (502) instead of waiting forever
 SERVE = [sys.executable, "-m", "basal.server"]  # what --gpus starts per GPU (spawn)
+MAX_REQUESTS = 1024  # --max-requests: per replica of the main pool by default (basal-serve's own --max-requests)
+LIMITS = ("max_requests", "per_key")  # what an OVERLOADED answer was refused by (/metrics)
+DECIDING = ("/v1/systemone", "/v1/basal")  # the routes whose questions may select a decision rule (experimental)
+UNREAD = object()  # a replica's decision rules that could not be read (Router.rules_of)
+
+
+class Overloaded(RuntimeError):
+    """A request beyond --max-requests in flight at the router, or beyond --max-requests-per-key for its key: 503
+    OVERLOADED with Retry-After, before its body is read (a retry may succeed)."""
+
+    def __init__(self, message, limit):
+        super().__init__(message)
+        self.limit = limit
+
+
+class Admitted:
+    """A request's place under the router's --max-requests (and its key's under --max-requests-per-key), from before
+    its body is read to its answer; release gives it back once."""
+
+    def __init__(self, router, key):
+        self.router, self.key, self.held = router, key, True
+        router.in_flight += 1
+        if key is not None:
+            router.by_key[key] = router.by_key.get(key, 0) + 1
+
+    def release(self):
+        if not self.held:
+            return
+        self.held = False
+        rt = self.router
+        rt.in_flight -= 1
+        if self.key is not None:
+            rt.by_key[self.key] -= 1
+            if not rt.by_key[self.key]:
+                del rt.by_key[self.key]  # (a key with nothing in flight takes no memory)
+
+
+def key_blocks(key):
+    """The chained hashes of the full BLOCK-character blocks of a routing key, at most KEY_BLOCKS of them: the i-th
+    stands for key[: BLOCK * (i + 1)]."""
+    out, h = [], b""
+    for i in range(BLOCK, min(len(key), BLOCK * KEY_BLOCKS) + 1, BLOCK):
+        h = hashlib.blake2b(h + key[i - BLOCK: i].encode("utf-8", "surrogatepass"), digest_size=8).digest()
+        out.append(h)
+    return out
+
+
+def recorded(n):
+    """The indices of a key's n blocks that --prefix-affinity records: 0, 1, 3, 7, ... (blocks 1, 2, 4, 8, ...) and the
+    last, so a state adds at most KEY_ENTRIES entries however long it is, and a later state that begins with it finds
+    its last block."""
+    out, i = [], 1
+    while i <= n:
+        out.append(i - 1)
+        i *= 2
+    return out + ([n - 1] if n and n - 1 not in out else [])
+
+
+KEY_ENTRIES = len(recorded(KEY_BLOCKS))
+
+
+def chat_key(req):
+    """The routing key of a chat completion request (POST /v1/chat/completions, basal-serve --chat-classify on): its
+    last user message's text (the text parts of a list joined by line breaks), what basal/chat.py reads as the state,
+    whitespace normalised; None without one. So a chat request goes by its state, as /v1/decisions goes by its input."""
+    msgs = req.get("messages") if isinstance(req, dict) else None
+    users = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"] if isinstance(msgs, list) else []
+    content = users[-1].get("content") if users else None
+    if isinstance(content, list):
+        content = "\n".join(p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text"
+                            and isinstance(p.get("text"), str))
+    return (" ".join(content.split()) or None) if isinstance(content, str) else None
+
+
+def structured_key(req):
+    """The routing key of a state given as a list or an object (chat messages, items): its JSON text as the model is
+    shown it (text_of), whitespace normalised; None otherwise. Used with --prefix-affinity or --state-holders only
+    (without them such a state goes by load, as before)."""
+    d = req if isinstance(req, dict) else None
+    state = d.get("state", d.get("input")) if d is not None else None
+    if not isinstance(state, (list, dict)):
+        return None
+    return " ".join(text_of(state).split()) or None
 
 
 def state_key(body):
@@ -186,6 +302,36 @@ def blend_answer(answer, members):
 GATES = ("ask_if", "depends_on")
 
 
+def selects_rule(req):
+    """Whether a request's questions select a decision rule (a question with "decision_rule")."""
+    qs = req.get("questions") if isinstance(req, dict) else None
+    return isinstance(qs, dict) and any(isinstance(q, dict) and "decision_rule" in q for q in qs.values())
+
+
+def request_part(body, content_type):
+    """The JSON request of a multipart/form-data body (its "request" part, as parse_body reads it; its media parts are
+    not read), None when it has none or is no such body (the replica answers it)."""
+    if not is_multipart(content_type):
+        return None
+    try:
+        parts = read_multipart(body, content_type)
+    except RequestError:
+        return None
+    return next((parse_body(data) for name, _, data in parts if name == "request"), None)
+
+
+def traces_of(resp):
+    """The response's "trace" by question name (a request with "trace": true), else None: the router keeps it with the
+    answers, so a question whose answer it replaces gets the trace of its new answer."""
+    t = resp.get("trace") if isinstance(resp, dict) else None
+    return t if isinstance(t, dict) else None
+
+
+def failed(answer):
+    """An answer that is a question's error ({"error", "code"}: basal-serve's "errors": "per_question")."""
+    return isinstance(answer, dict) and "error" in answer and "type" not in answer
+
+
 def ungated(questions, names):
     """The named questions of a request without ask_if / depends_on: what a cascade level or a blend model is asked
     again (the questions a gate names may not be among them; the router applies the gates to the final answers)."""
@@ -210,9 +356,12 @@ def gate_order(questions):
 
 def answer_key(answer):
     """The canonical answer of a choice / noul / score answer, as basal-serve's ask_if reads it: the choice, "true" /
-    "false" (true on a tie), the top score level; None for another answer or none."""
+    "false" (true on a tie), the top score level, the decision rule's key of an answer with a "decision"; None for
+    another answer or none."""
     if not isinstance(answer, dict):
         return None
+    if isinstance(answer.get("decision"), dict) and isinstance(answer["decision"].get("key"), str):
+        return answer["decision"]["key"]
     t, p = answer.get("type"), answer.get("probabilities")
     if t == "choice":
         return answer.get("choice")
@@ -385,12 +534,19 @@ class Ring:
 
 class Router:
     def __init__(self, replicas, transport=None, factor=LOAD_FACTOR, seed=0, escalate=(), below=0.0, routes=None,
-                 levels=None, blend=None, blend_weight=1.0, fallback=None, timeout=None):
+                 levels=None, blend=None, blend_weight=1.0, fallback=None, timeout=None, max_requests=None,
+                 max_per_key=None, prefix_affinity=False, state_holders=False):
         """escalate, below: one cascade level; levels: [(URLs, threshold), ...] for levels 2, 3, ... instead;
         blend: [(URLs, weight), ...] asked beside the replicas (weight blend_weight); fallback: {url, model, below,
         timeout, extra} of the LLM after the last level; timeout: seconds of a replica call (--replica-timeout,
-        None: no deadline)."""
+        None: no deadline); max_requests: decision requests in flight at once (--max-requests; None: MAX_REQUESTS
+        per replica of replicas); max_per_key: one API key's (--max-requests-per-key; None: no cap of its own);
+        prefix_affinity, state_holders: --prefix-affinity, --state-holders (off: routed as before 3.0)."""
         import httpx
+        self.max_requests = MAX_REQUESTS * max(1, len(replicas)) if max_requests is None else max_requests
+        self.max_per_key = max_per_key
+        self.in_flight, self.by_key = 0, {}  # decision requests the router holds, and per API key name
+        self.overloaded = dict.fromkeys(LIMITS, 0)
         levels = [(list(u), b) for u, b in (levels if levels is not None else [(escalate, below)]) if u]
         self.levels = [(f"level:{k}", b) for k, (_, b) in enumerate(levels, start=2)]  # (level k's pool, k - 1's threshold)
         blend = [(list(u), w) for u, w in (blend or []) if u]
@@ -410,7 +566,15 @@ class Router:
         self.scripts = {}
         self.ready = set()
         self.load = {r: 0 for r in self.replicas}
-        self.routed = {(r, how): 0 for r in self.replicas for how in ("state", "load")}
+        # a replica's GET /v1/models "decision_rules" (None: no file) with the readiness generation it was read in,
+        # read when a request that selects a rule first needs it; a replica's generation changes every time it leaves
+        # or joins the ready ones (a failed call or poll, a restart that may load another file), which forgets it
+        self.rules, self.gen = {}, {r: 0 for r in self.replicas}
+        self.prefix, self.holding = bool(prefix_affinity), bool(state_holders)
+        self.hows = ROUTED + (("held",) if self.holding else ()) + (("prefix",) if self.prefix else ())
+        self.routed = {(r, how): 0 for r in self.replicas for how in self.hows}
+        self.blocks = {}  # pool -> OrderedDict(block hash -> the replica that last answered a state with that beginning)
+        self.holders = collections.OrderedDict()  # (pool, hash of a state) -> the replicas that answered it, in order
         self.failed = {r: 0 for r in self.replicas}
         self.factor = factor
         self.rng = random.Random(seed)
@@ -420,16 +584,89 @@ class Router:
             timeout=httpx.Timeout(timeout, connect=CONNECT_S if timeout is None else min(CONNECT_S, timeout)),
             transport=transport, limits=httpx.Limits(max_connections=None, max_keepalive_connections=256))
 
-    def choose(self, key, pool="main"):
-        """(replica, how) for a request with routing key key (None: by load), among the replicas of pool."""
+    def admit(self, key=None):
+        """A decision request's place (Admitted), or Overloaded: --max-requests in flight at the router, or key (the
+        name of the API key the router checked; None without --api-keys) at --max-requests-per-key."""
+        if self.in_flight >= self.max_requests:
+            self.overloaded["max_requests"] += 1
+            raise Overloaded(f"this router has {self.in_flight} requests in flight, the most it takes at once "
+                             f"(--max-requests {self.max_requests}); retry later", "max_requests")
+        if key is not None and self.max_per_key is not None and self.by_key.get(key, 0) >= self.max_per_key:
+            self.overloaded["per_key"] += 1
+            raise Overloaded(f"this API key has {self.by_key[key]} requests in flight at this router, the most one key "
+                             f"takes at once (--max-requests-per-key {self.max_per_key}); retry later", "per_key")
+        return Admitted(self, key)
+
+    def choose(self, key, pool="main", hs=None, only=None):
+        """(replica, how) for a request with routing key key (None: by load), among the replicas of pool (and of
+        `only`, when given): with --state-holders the least loaded replica that answered the same state ("held"), with
+        --prefix-affinity the one that answered the longest beginning of it ("prefix"), each within the load bound;
+        else the ring's ("state"). hs: key_blocks(key), when the caller has them."""
+        ready = self.ready if only is None else self.ready & set(only)
         if key is not None:
-            r = self.rings[pool].pick(key, self.load, self.ready, self.factor)
+            if self.holding:
+                r = self._held(key, pool)
+                if r is not None and r in ready:
+                    return r, "held"
+            if self.prefix:
+                r = self._prefix(key_blocks(key) if hs is None else hs, pool, len(key))
+                if r is not None and r in ready:
+                    return r, "prefix"
+            r = self.rings[pool].pick(key, self.load, ready, self.factor)
             return r, "state"
-        ready = sorted(self.ready & set(self.pools[pool]))
+        ready = sorted(ready & set(self.pools[pool]))
         if not ready:
             return None, "load"
         a, b = self.rng.choice(ready), self.rng.choice(ready)
         return (a if self.load[a] <= self.load[b] else b), "load"
+
+    def _cap(self, pool):
+        """The load bound: a replica takes a request while it holds at most factor x the mean in flight over the ready
+        replicas of pool, counting this request (the ring's bound, Ring.pick)."""
+        names = [n for n in self.pools[pool] if n in self.ready]
+        return math.ceil(self.factor * (sum(self.load.get(n, 0) for n in names) + 1) / len(names)) if names else 0
+
+    def _held(self, key, pool):
+        """--state-holders: the least loaded ready replica that answered this state, within the load bound (the first
+        that answered it on a tie); None without one."""
+        held = self.holders.get((pool, _h(key)))
+        cap = self._cap(pool) if held else 0
+        fit = [r for r in held or () if r in self.ready and self.load.get(r, 0) + 1 <= cap]
+        return min(fit, key=lambda r: self.load.get(r, 0)) if fit else None
+
+    def _prefix(self, hs, pool, n):
+        """--prefix-affinity: the replica that last answered the longest recorded beginning of a key of n characters
+        (whole blocks; the first MiB of a longer key), when that beginning is at least as long as the rest (a shared
+        letterhead does not pin unrelated documents), the replica is ready and within the load bound; else None."""
+        idx = self.blocks.get(pool)
+        if not idx or not hs:
+            return None
+        for i in range(len(hs) - 1, -1, -1):  # (the deepest recorded block: it stands for the whole beginning)
+            r = idx.get(hs[i])
+            if r is not None:
+                m = (i + 1) * BLOCK
+                ok = m >= min(n, BLOCK * KEY_BLOCKS) - m and r in self.ready and self.load.get(r, 0) + 1 <= self._cap(pool)
+                return r if ok else None
+        return None
+
+    def _remember(self, key, hs, pool, r):
+        """A state replica r answered (200: it read, and may cache, it): --state-holders adds r to its holders,
+        --prefix-affinity records its blocks for r. A request refused or failed records nothing."""
+        if self.holding:
+            k = (pool, _h(key))
+            held = self.holders.pop(k, [])
+            if r not in held:
+                held.append(r)
+            self.holders[k] = held  # (the most recently used last)
+            while len(self.holders) > HOLDERS:
+                self.holders.popitem(last=False)
+        if self.prefix and hs:
+            idx = self.blocks.setdefault(pool, collections.OrderedDict())
+            for i in recorded(len(hs)):
+                idx[hs[i]] = r
+                idx.move_to_end(hs[i])
+            while len(idx) > MAX_BLOCKS:
+                idx.popitem(last=False)
 
     async def poll(self):
         """Readiness of every replica (GET /health: 200 = ready)."""
@@ -438,7 +675,7 @@ class Router:
                 ok = (await self.client.get(r + "/health", timeout=5)).status_code == 200
             except Exception:  # noqa: BLE001  (down or still binding)
                 ok = False
-            (self.ready.add if ok else self.ready.discard)(r)
+            (self.set_ready if ok else self.set_unready)(r)
         await asyncio.gather(*(one(r) for r in self.replicas))
 
     async def forward(self, path, body, headers):
@@ -446,15 +683,33 @@ class Router:
         its low-confidence questions to the escalation replicas."""
         req = parse_body(body)  # read once (None: not a request the replicas take; the replica answers it)
         key = state_key(req)  # (every call of the request goes by its state: the sub-requests keep it)
-        if path == "/v1/decisions":  # as it is (OpenAI's shape: the cascade, blend and fallback read basal answers)
+        if path == "/v1/chat/completions":  # (its state: the last user message, as basal/chat.py reads it)
+            key = chat_key(req)
+        if key is None and (self.prefix or self.holding):  # (a list / object state: by its JSON text then)
+            key = structured_key(req)
+        if path in ("/v1/decisions", "/v1/chat/completions"):  # as it is (OpenAI's shapes: the cascade, blend and
+            # fallback read basal answers)
             return await self._send("main", path, body, headers, key)
+        only = None  # (a request that selects a decision rule: the replicas whose rules were read for it)
+        selecting = path in DECIDING and selects_rule(req if req is not None else
+                                                      request_part(body, headers.get("content-type")))
+        if selecting:
+            why, only = await self.rules_refused(headers)
+            if why is not None:
+                code, message = why
+                out = dict(error_object(path, 422, message, "INVALID_REQUEST"), decision_rules_code=code)
+                return 422, json.dumps(out).encode(), "application/json"
+        if is_multipart(headers.get("content-type")) and (self.levels or self.blends or self.fallback
+                or getattr(self, "certificate", None) is not None or any(k.startswith("script:") for k in self.rings)):
+            why = "multipart cannot be evaluated under the configured router policy; send JSON with inline media"
+            return 422, json.dumps(error_object(path, 422, why, "INVALID_REQUEST")).encode(), "application/json"
         pool = "main"
         if any(name.startswith("script:") for name in self.rings):  # --route
             sc = script_of(req.get("state")) if req is not None else None
             if sc is not None:
                 self.scripts[sc] = self.scripts.get(sc, 0) + 1
                 pool = f"script:{sc}" if f"script:{sc}" in self.rings else pool
-        status, content, ctype = await self._send(pool, path, body, headers, key)
+        status, content, ctype = await self._send(pool, path, body, headers, key, only)
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
             content = await self._stages(path, req, content, headers, key)
             if b'"ask_if"' in body:
@@ -488,14 +743,18 @@ class Router:
             return 200, content, ctype
         if not order or not isinstance(answers, dict):
             return 200, content, ctype
-        tried = set()
+        tried, traces = set(), traces_of(resp)
         for _ in range(len(order) + 1):
             todo, open_ = [], set()  # (open: asked now, or gated on a question that is)
             for name, ask in order:
+                if failed(answers.get(name)):  # ("errors": "per_question": the replica's error stays the answer)
+                    continue
                 if any(x in open_ for x in ask):
                     open_.add(name)
                 elif not gates_pass(answers, ask):
                     answers[name] = None
+                    if traces is not None:
+                        traces[name] = skip_trace(qs[name])
                 elif answers.get(name) is None and name not in tried:
                     todo.append(name)
                     open_.add(name)
@@ -512,6 +771,10 @@ class Router:
                 continue
             for q in todo:
                 answers[q] = (r2.get("answers") or {}).get(q)
+                if traces is not None:  # (its own trace: it was asked, through the stages, as the others were)
+                    t2 = (traces_of(r2) or {}).get(q)
+                    traces[q] = t2 if isinstance(t2, dict) else skip_trace(qs[q]) if answers[q] is None else routed(
+                        answers[q], "asked once the router applied its ask_if to the final answers")
             for k in ("cascade", "fallback"):  # what the stages did to them
                 if isinstance(r2.get(k), dict) and k not in resp:
                     resp[k] = r2[k]
@@ -555,6 +818,10 @@ class Router:
                 continue
             keys = [k for k, _ in opts]
             p = None if probs is None else dict(zip(keys, probs))
+            if traces_of(resp) is not None:
+                resp["trace"][q] = routed({"choice": keys[i], "probabilities": p}, (
+                    f"basal's top probability {top_probability(a):.4f} is below --fallback-below "
+                    f"{self.fallback['below']:g}: the fallback LLM ({model}) answered {keys[i]!r}, not calibrated"), keys)
             answers[q] = {"type": "choice", "choice": keys[i], "probabilities": p,
                           "confidence": None if p is None else max(p.values()), "answered_by": "fallback",
                           "model": model, "calibrated": False,
@@ -629,8 +896,24 @@ class Router:
             members = [m for m in members if m[0] > 0]  # (a weight of 0: the model takes no part, the first one too)
             if len(members) > 1:
                 answers[q] = blend_answer(members[0][2], members)
+                why = f"the blend of {len(members)} models' probabilities (weights {[w for w, _, _ in members]})"
             elif members:  # only one model answered (or has a weight): its answer as it is
                 answers[q] = dict(members[0][2], blend={"models": [members[0][1]], "weights": [members[0][0]]})
+                why = f"the answer of {members[0][1]}, the only model of the blend that answered"
+            traces = traces_of(resp)
+            if members and traces is not None:
+                if len(members) == 1 and members[0][2] is a and isinstance(traces.get(q), dict):
+                    # (the first replica's own answer, unchanged: calibrated, its certified fields kept, and so its trace)
+                    traces[q] = dict(traces[q], reason=f"{traces[q].get('reason')}; the only model of the blend that "
+                                                       f"answered")
+                else:
+                    t = routed(answers[q], "")
+                    conf = answers[q].get("confidence")
+                    conf = conf if isinstance(conf, (int, float)) and not isinstance(conf, bool) else \
+                        top_probability(answers[q])
+                    note = ", not calibrated" if answers[q].get("calibrated") is False else ""
+                    t["reason"] = f"{why}: {t['chosen']!r} at {fmt(conf)}{note}"
+                    traces[q] = t
             self.blended[len(members)] = self.blended.get(len(members), 0) + 1
         return json.dumps(resp, ensure_ascii=False).encode()
 
@@ -646,7 +929,7 @@ class Router:
         named = len(self.levels) > 1
         level = {} if level_out is None else level_out
         for q, a in answers.items():
-            if isinstance(a, dict):
+            if isinstance(a, dict) and not failed(a):  # (an error answer stays as the replica gave it)
                 a["answered_by"] = "first"
                 if named:
                     a["level"], a["model"] = 1, resp.get("model")
@@ -661,9 +944,20 @@ class Router:
             st, c2, _ = await self._send(pool, path, json.dumps(sub).encode(), headers, key)
             if st != 200:
                 break
-            r2 = json.loads(c2)
+            try:
+                r2 = json.loads(c2)
+            except (ValueError, UnicodeError):
+                break
+            if not isinstance(r2, dict) or not isinstance(r2.get("answers"), dict):
+                break
+            traces, t2 = traces_of(resp), traces_of(r2) or {}
             for q, a in (r2.get("answers") or {}).items():
                 if q in low and isinstance(a, dict):
+                    if traces is not None:  # (the trace of the answer returned: this level's, and why it was asked)
+                        why = (f"escalated to level {k + 1} ({r2.get('model')}): level {k}'s top probability "
+                               f"{top_probability(answers[q]):.4f} is below {below:g}")
+                        traces[q] = (dict(t2[q], reason=f"{t2[q].get('reason')}; {why}") if isinstance(t2.get(q), dict)
+                                     else routed(a, why))
                     a["answered_by"] = "escalated"
                     if named:
                         a["level"], a["model"] = k + 1, r2.get("model")
@@ -672,18 +966,85 @@ class Router:
                     if k == 1:
                         done.append(q)
         self.answered["escalated"] += len(done)
-        self.answered["first"] += sum(1 for a in answers.values() if isinstance(a, dict)) - len(done)
+        self.answered["first"] += sum(1 for a in answers.values() if isinstance(a, dict) and not failed(a)) - len(done)
         for k in level.values():
             self.by_level[k] += 1
         below = [b for _, b in self.levels] if named else self.levels[0][1]
         resp["cascade"] = {"below": below, "escalated": done}
         return json.dumps(resp, ensure_ascii=False).encode()
 
-    async def _send(self, pool, path, body, headers, key=None):
-        """One call of a replica of the pool, chosen by key (state_key of the request: None, by load)."""
-        r, how = self.choose(key, pool)
+    def set_ready(self, r):
+        """Replica r answers /health: ready (a replica that was not starts a new readiness generation)."""
+        if r not in self.ready:
+            self.gen[r] = self.gen.get(r, 0) + 1
+            self.rules.pop(r, None)
+            self.ready.add(r)
+
+    def set_unready(self, r):
+        """Replica r failed a poll or a call: not ready, and what it reported is forgotten (a new generation)."""
+        self.forget(r)
+        self.ready.discard(r)
+
+    def forget(self, r):
+        """What replica r reported (its decision rules) is forgotten: a new readiness generation, read again when a
+        request that selects a rule needs it. Its place in rotation is unchanged."""
+        self.gen[r] = self.gen.get(r, 0) + 1
+        self.rules.pop(r, None)
+
+    async def rules_of(self, r, headers):
+        """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once per
+        readiness generation; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read."""
+        gen = self.gen.get(r, 0)
+        cached = self.rules.get(r)
+        if cached is not None and cached[0] == gen:
+            return cached[1]
+        try:
+            resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
+            entry = resp.json()["models"][0] if resp.status_code == 200 else {}
+        except Exception:  # noqa: BLE001  (down, not JSON, another shape: asked again next time)
+            return UNREAD
+        if not isinstance(entry, dict) or "decision_rules" not in entry:
+            return UNREAD
+        if self.gen.get(r, 0) == gen:  # (kept only for the generation it was read in)
+            self.rules[r] = (gen, entry["decision_rules"])
+        return entry["decision_rules"]
+
+    async def rules_refused(self, headers):
+        """For a request whose questions select a decision rule -> (why it is refused here: (decision_rules_code,
+        message), or None to pass it on; the replicas it may go to). Never under --blend, --escalate or --fallback,
+        which replace a plain answer (its decision would no longer be the rule's on the probabilities it gives);
+        otherwise only when every ready replica reports the same decision rules (the same file's id and sha256, or
+        none), so it is decided alike whichever replica it reaches. It goes only to the replicas whose rules were read
+        for it and that stayed ready meanwhile (one that became ready during the reading is checked by the next
+        request)."""
+        if self.levels or self.blends or self.fallback:
+            what = ", ".join(f for f, on in (("--escalate", self.levels), ("--blend", self.blends),
+                                              ("--fallback", self.fallback)) if on)
+            return ("unsupported_routing", f"decision rules are not applied through a router with {what}, which "
+                                           "replaces answers: send the request to a router without them"), None
+        gens = {r: self.gen.get(r, 0) for r in sorted(self.replicas) if r in self.ready}
+        ask = {k: v for k, v in headers.items() if k not in ("content-type", "content-length")}
+        got = await asyncio.gather(*(self.rules_of(r, ask) for r in gens))
+        seen = set()
+        for r, block in zip(gens, got):
+            if block is UNREAD:
+                return ("rules_mismatch", f"replica {r} does not report its decision rules (GET /v1/models): every "
+                                          "replica must be basal-serve 3.0 or later for a request that selects a "
+                                          "rule"), None
+            seen.add(None if not isinstance(block, dict) else (block.get("id"), block.get("sha256")))
+        if len(seen) > 1:
+            return ("rules_mismatch", "the replicas serve different decision rules (--decision-rules): a request that "
+                                      "selects a rule is decided only when every replica serves the same file"), None
+        return None, {r for r, g in gens.items() if r in self.ready and self.gen.get(r, 0) == g}
+
+    async def _send(self, pool, path, body, headers, key=None, only=None):
+        """One call of a replica of the pool, chosen by key (state_key of the request: None, by load), among `only`
+        when given (a request that selects a decision rule: the replicas whose rules were read for it); with
+        --prefix-affinity or --state-holders, a state the replica answers (200) is remembered for it."""
+        hs = key_blocks(key) if self.prefix and key is not None else None
+        r, how = self.choose(key, pool, hs, only)
         if r is None:
-            return 503, b'{"error": "no basal replica is ready"}', "application/json"
+            return 503, json.dumps(error_object(path, 503, "no basal replica is ready")).encode(), "application/json"
         self.load[r] += 1
         self.routed[(r, how)] += 1
         import httpx
@@ -692,17 +1053,23 @@ class Router:
             resp = await asyncio.wait_for(self.client.post(r + path, content=body, headers=headers), self.timeout)
             if resp.status_code >= 500:
                 self.failed[r] += 1
+            if resp.status_code == 503:  # (starting, perhaps after a restart with another rules file, overloaded or
+                self.forget(r)  # stalled: its rules are read again before a request that selects one goes to it)
+            if resp.status_code == 200 and key is not None and (self.prefix or self.holding):
+                self._remember(key, hs, pool, r)
             return resp.status_code, resp.content, resp.headers.get("content-type", "application/json")
         except (asyncio.TimeoutError, httpx.TimeoutException) as e:
             self.failed[r] += 1
             if isinstance(e, httpx.ConnectTimeout):  # unreachable: out until its next /health poll. A call past the
-                self.ready.discard(r)  # deadline was slow (a large rank request): the replica stays in rotation
+                self.set_unready(r)  # deadline was slow (a large rank request): the replica stays in rotation
             what = "connecting" if isinstance(e, httpx.ConnectTimeout) else f"after {self.timeout:g} s"
-            return 504, json.dumps({"error": f"replica {r}: timed out {what}"}).encode(), "application/json"
+            body = error_object(path, 504, f"replica {r}: timed out {what}")
+            return 504, json.dumps(body).encode(), "application/json"
         except Exception as e:  # noqa: BLE001
             self.failed[r] += 1
-            self.ready.discard(r)
-            return 502, json.dumps({"error": f"replica {r}: {type(e).__name__}"}).encode(), "application/json"
+            self.set_unready(r)
+            return 502, json.dumps(error_object(path, 502, f"replica {r}: {type(e).__name__}")).encode(), \
+                "application/json"
         finally:
             self.load[r] -= 1
 
@@ -712,10 +1079,22 @@ class Router:
              [({"replica": r}, int(r in self.ready)) for r in self.replicas]),
             ("basal_router_in_flight", "requests the router has in flight at the replica", "gauge",
              [({"replica": r}, self.load[r]) for r in self.replicas]),
-            ("basal_router_routed_total", "requests routed, by the state's hash or by load", "counter",
+            ("basal_router_routed_total", "requests routed, by the state's hash or by load (held: to a replica that "
+             "answered the same state, --state-holders; prefix: to the one that answered its beginning, "
+             "--prefix-affinity)", "counter",
              [({"replica": r, "by": how}, n) for (r, how), n in self.routed.items()]),
             ("basal_router_failed_total", "requests the replica answered with 5xx or not at all", "counter",
-             [({"replica": r}, n) for r, n in self.failed.items()])]
+             [({"replica": r}, n) for r, n in self.failed.items()]),
+            ("basal_router_requests_in_flight", "decision requests the router holds, from before their body is read to "
+             f"their answer (--max-requests {self.max_requests})", "gauge", [({}, self.in_flight)]),
+            ("basal_router_overloaded_total", "requests answered 503 OVERLOADED, by the limit that refused them "
+             "(max_requests: --max-requests; per_key: --max-requests-per-key)", "counter",
+             [({"limit": k}, n) for k, n in self.overloaded.items()])]
+            + ([("basal_router_affinity_blocks", "beginnings of states --prefix-affinity remembers (block entries, "
+                 f"at most {MAX_BLOCKS} per pool)", "gauge", [({}, sum(map(len, self.blocks.values())))])]
+               if self.prefix else [])
+            + ([("basal_router_state_holders", f"states --state-holders remembers the replicas of (at most {HOLDERS})",
+                 "gauge", [({}, len(self.holders))])] if self.holding else [])
             + ([("basal_router_answers_total", "answers by the first replica / escalated (--escalate)", "counter",
                  [({"answered_by": k}, n) for k, n in self.answered.items()])] if self.levels else [])
             + ([("basal_router_level_answers_total", "answers by cascade level (1: the first replica)", "counter",
@@ -729,12 +1108,20 @@ class Router:
                  [({"script": k}, n) for k, n in sorted(self.scripts.items())])] if self.scripts else []))
 
 
+def overloaded_body(path, e):
+    """The 503 body of a request the router refused (Overloaded): basal-serve's {"error", "code": "OVERLOADED"}, and
+    OpenAI's error object on /v1/decisions and /v1/chat/completions (request.error_object), as basal-serve answers
+    each."""
+    return error_object(path, 503, str(e), "OVERLOADED")
+
+
 def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signal.SIGTERM), on_stop=None, ui=None,
-        max_body=MAX_BODY_BYTES, hosts=None):
+        max_body=MAX_BODY_BYTES, hosts=None, keys=None):
     """The router's app. procs: the replicas it started (--gpus); on_stop: called at shutdown (main: Replicas.stop);
     ui: the basal.router_ui.RouterUI of --ui on (its decision routes recorded, GET /ui/state, and the page at /ui);
     max_body: --max-body-mb in bytes (a larger body answers 413 before the router reads it whole, as basal-serve);
-    hosts: the Host names a request may give (auth.allowed_hosts; None: not checked)."""
+    hosts: the Host names a request may give (auth.allowed_hosts; None: not checked); keys: the auth.ApiKeys of
+    --api-keys (None: the router checks no key, the replicas do)."""
     from contextlib import asynccontextmanager
     poll_s = POLL_S if poll_s is None else poll_s
 
@@ -748,19 +1135,31 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     async def post(request):
         """A client that disconnects (a timeout, a retry) cancels the request: every call it has made to a replica is
         cancelled, which closes that connection, so the replica cancels its own request in turn (its queued work is
-        dropped). Without it the router held the replica's connection until the replica answered nobody."""
-        headers = {"content-type": "application/json", **key_headers(request.headers.raw)}
-        if request.scope.get("basal.request_id"):  # (request_ids below: the client's, or one it made)
-            headers["x-request-id"] = request.scope["basal.request_id"]
+        dropped). Without it the router held the replica's connection until the replica answered nobody. The request
+        is admitted first (--max-requests, --max-requests-per-key for the key protect checked): one beyond them
+        answers 503 OVERLOADED before its body is read, and one admitted keeps its place to its answer."""
+        record = request.scope.get("basal.api_key")
         try:
-            body = await request.body()
-        except ClientDisconnect:  # the client left while sending the body
-            return JSONResponse(*CLIENT_GONE)
-        out = await until_disconnect(request, router.forward(request.url.path, body, headers))
-        if out is None:  # the client is gone
-            return JSONResponse(*CLIENT_GONE)
-        status, content, ctype = out
-        return Response(content, status_code=status, media_type=ctype)
+            place = router.admit(record["name"] if isinstance(record, dict) else None)
+        except Overloaded as e:
+            return JSONResponse(overloaded_body(request.url.path, e), status_code=503, headers={"Retry-After": "1"})
+        try:
+            headers = {"content-type": "application/json", **key_headers(request.headers.raw)}
+            if is_multipart(request.headers.get("content-type")):  # (media as parts: to a replica as it came, by load)
+                headers["content-type"] = request.headers["content-type"]
+            if request.scope.get("basal.request_id"):  # (request_ids below: the client's, or one it made)
+                headers["x-request-id"] = request.scope["basal.request_id"]
+            try:
+                body = await request.body()
+            except ClientDisconnect:  # the client left while sending the body
+                return JSONResponse(*CLIENT_GONE)
+            out = await until_disconnect(request, router.forward(request.url.path, body, headers))
+            if out is None:  # the client is gone
+                return JSONResponse(*CLIENT_GONE)
+            status, content, ctype = out
+            return Response(content, status_code=status, media_type=ctype)
+        finally:
+            place.release()
 
     def main_ready():
         """The ready replicas of the pool of ordinary requests: an escalation or blend pool alone serves none."""
@@ -773,13 +1172,35 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 "pools": {name: sum(r in router.ready for r in urls) for name, urls in router.pools.items()}}
         return JSONResponse(body, status_code=200 if up else 503)
 
+    def router_info():
+        """The router's part of GET /v1/capabilities: its own limits and options, which apply before a replica's
+        (counts and switches only: no URL, path or key)."""
+        return {"replicas": len(router.pools["main"]), "ready": len(main_ready()),
+                "max_requests": router.max_requests, "max_requests_per_key": router.max_per_key,
+                "max_body_bytes": max_body, "api_keys": keys is not None, "replica_timeout_s": router.timeout,
+                "load_factor": router.factor, "prefix_affinity": router.prefix, "state_holders": router.holding,
+                "cascade_levels": len(router.levels) + 1 if router.levels else None,
+                "blend_models": len(router.blends) + 1 if router.blends else None,
+                "fallback": router.fallback is not None,
+                "routes": sorted(name.split(":", 1)[1] for name in router.rings if name.startswith("script:"))}
+
     async def models(request):
+        """GET /v1/models, /v1/capabilities (and /capabilities): the first ready replica's of the main pool; the
+        capabilities with the router's own part added ("router", router_info)."""
+        caps = request.url.path in ("/v1/capabilities", "/capabilities")
         for r in main_ready():
             try:
-                resp = await router.client.get(r + "/v1/models", timeout=10, headers=key_headers(request.headers.raw))
-                return Response(resp.content, status_code=resp.status_code, media_type="application/json")
+                resp = await router.client.get(r + request.url.path, timeout=10, headers=key_headers(request.headers.raw))
             except Exception:  # noqa: BLE001
                 continue
+            if caps and resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    return JSONResponse(dict(data, router=router_info()))
+            return Response(resp.content, status_code=resp.status_code, media_type="application/json")
         return JSONResponse({"error": "no basal replica is ready"}, status_code=503)
 
     async def metrics(_):
@@ -805,15 +1226,16 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
 
     from starlette.middleware import Middleware
 
-    from .auth import host_check, request_ids
+    from .auth import host_check, protect, request_ids
     ids = [Middleware(request_ids),  # x-request-id on every response, passed on to the replicas
+           *([Middleware(protect, keys)] if keys is not None else []),  # (401 before anything reads the request)
            Middleware(limit_body, max_body)]  # (413 before a body is read whole)
     if hosts is not None:  # (outermost: DNS rebinding and other sites' pages are refused first)
         ids.insert(0, Middleware(host_check, hosts))
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
-              Route("/v1/decisions", post, methods=["POST"]),
+              Route("/v1/decisions", post, methods=["POST"]), Route("/v1/chat/completions", post, methods=["POST"]),
               Route("/health", health), Route("/health/", health), Route("/v1/models", models),
-              Route("/metrics", metrics)]
+              Route("/v1/capabilities", models), Route("/capabilities", models), Route("/metrics", metrics)]
     if ui is None:
         return Starlette(routes=routes, lifespan=lifespan, middleware=ids)
     return ui.page(Starlette(routes=ui.routes(routes), lifespan=lifespan, middleware=ids))
@@ -976,7 +1398,20 @@ def fallback_config(a, blend):
             "extra": extra}
 
 
+def _positive(text):
+    """argparse type: a whole number >= 1."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number >= 1")
+    return n
+
+
 def main(argv=None):
+    from . import cli
+    cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line (the replicas it starts stay quiet)
     argv = list(sys.argv[1:] if argv is None else argv)
     serve_args = argv[argv.index("--") + 1:] if "--" in argv else []
     argv = argv[: argv.index("--")] if "--" in argv else argv
@@ -990,7 +1425,17 @@ def main(argv=None):
                     help="the Host names a request may give besides localhost / 127.0.0.1 / ::1 (others: 403); "
                          "checked by default when bound to a loopback --host (DNS rebinding); \"*\": never checked")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--load-factor", dest="load_factor", type=float, default=LOAD_FACTOR)
+    ap.add_argument("--load-factor", dest="load_factor", type=float, default=LOAD_FACTOR,
+                    help="a replica already holding more than this x the mean requests in flight takes no new one "
+                         "(the ring passes it on; --state-holders and --prefix-affinity choose within the same bound); "
+                         "default %(default)s")
+    ap.add_argument("--state-holders", dest="state_holders", choices=["off", "on"], default="off",
+                    help="a state's later requests go to the least loaded replica that already answered it, within "
+                         "--load-factor: a state passed on once is not a state-cache miss each time (default off)")
+    ap.add_argument("--prefix-affinity", dest="prefix_affinity", choices=["off", "on"], default="off",
+                    help="a state that begins with one answered before (a growing agent trace or chat, an edited "
+                         "document) goes to the replica that answered it, within --load-factor, so its state cache "
+                         "holds the beginning (default off)")
     ap.add_argument("--escalate", nargs="*", action="append", default=[],
                     help="escalation replicas (a bigger model) for the cascade; repeat for further levels")
     ap.add_argument("--escalate-below", dest="escalate_below", type=float, action="append", default=[],
@@ -1000,6 +1445,17 @@ def main(argv=None):
     ap.add_argument("--max-body-mb", dest="max_body_mb", type=float, default=MAX_BODY_BYTES / 2**20, metavar="MB",
                     help="a request body over MB MiB answers 413 before the router reads it whole (basal-serve's "
                          "default, %(default)s)")
+    ap.add_argument("--max-requests", dest="max_requests", type=_positive, default=None, metavar="N",
+                    help="decision requests in flight at the router at once (default: 1,024 per replica of --replicas "
+                         "/ --gpus); one beyond them answers 503 (code OVERLOADED, Retry-After: 1) before its body is "
+                         "read")
+    ap.add_argument("--api-keys", dest="api_keys", default=None, metavar="PATH",
+                    help="check a client's API key at the router (basal-serve's key file of SHA-256 digests, re-read "
+                         "when it changes): 401 without a valid one; GET /health stays open, GET /v1/keys needs an "
+                         "admin key; the key still goes on to the replicas")
+    ap.add_argument("--max-requests-per-key", dest="max_requests_per_key", type=_positive, default=None, metavar="N",
+                    help="with --api-keys: one key's requests in flight at once (default: no cap of its own); one "
+                         "beyond them answers 503 OVERLOADED, so a key cannot take every place of --max-requests")
     ap.add_argument("--replica-timeout", dest="replica_timeout", type=float, default=None,
                     help="seconds a replica has to answer a call (then 504; a cascade level or a blend model keeps the "
                          "previous answers); default: no deadline")
@@ -1032,6 +1488,11 @@ def main(argv=None):
         raise SystemExit("basal-router: --replica-timeout must be a number of seconds > 0")
     if not (math.isfinite(a.max_body_mb) and a.max_body_mb > 0):
         raise SystemExit("basal-router: --max-body-mb must be a number above 0")
+    if a.max_requests_per_key is not None and not a.api_keys:
+        raise SystemExit("basal-router: --max-requests-per-key needs --api-keys (the router counts the keys it checks; "
+                         "a key it only passes on could be any text)")
+    if a.api_keys and not os.path.isfile(a.api_keys):  # (re-read while running, as basal-serve: only a warning)
+        print(f"warning: --api-keys {a.api_keys}: no such file; every request gets 401 until it exists", file=sys.stderr)
     cascade = levels(a.escalate, a.escalate_below)
     first, blend = blends(a.blend, a.blend_weights, cascade)
     fallback = fallback_config(a, blend)
@@ -1052,13 +1513,17 @@ def main(argv=None):
             raise SystemExit(f"basal-router: --route {x!r}: SCRIPT=URL[,URL], SCRIPT one of {', '.join(SCRIPTS)}, other")
         routes[k] = v.split(",")
     router = Router(urls, factor=a.load_factor, levels=cascade, routes=routes, blend=blend, blend_weight=first,
-                    fallback=fallback, timeout=a.replica_timeout)
+                    fallback=fallback, timeout=a.replica_timeout, max_requests=a.max_requests,
+                    max_per_key=a.max_requests_per_key, prefix_affinity=a.prefix_affinity == "on",
+                    state_holders=a.state_holders == "on")
     ui = None
     if a.ui == "on":  # basal/router_ui.py: the page at /ui, its state at /ui/state
         from .router_ui import RouterUI
         ui = RouterUI(router, a, vars(ap.parse_args([])))
-        print(f"basal-router: web UI at http://{a.host}:{a.port}/ui (open to whoever reaches this port, as /metrics "
-              "is; replicas started with --api-keys need the key on the page)", flush=True)
+        print(f"basal-router: web UI at http://{a.host}:{a.port}/ui " + (
+              "(its state needs an API key, as every route but /health)" if a.api_keys else
+              "(open to whoever reaches this port, as /metrics is; replicas started with --api-keys need the key on "
+              "the page)"), flush=True)
 
     def ended(sig, _frame):
         """SIGTERM / SIGINT / SIGHUP outside uvicorn, or re-raised by it after its shutdown: the replicas end first."""
@@ -1071,10 +1536,11 @@ def main(argv=None):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), ended)
     try:
-        from .auth import allowed_hosts
-        hosts = allowed_hosts(a.host, a.allowed_hosts)
+        from .auth import ApiKeys, allowed_hosts
+        hosts = allowed_hosts(a.host, a.allowed_hosts, a.api_keys)
         uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
-                        hosts=hosts), host=a.host, port=a.port, log_level="warning")
+                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None), host=a.host, port=a.port,
+                    log_level="warning")
     finally:
         replicas.stop()
     if router.dead:

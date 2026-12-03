@@ -130,6 +130,14 @@ describe("decide against basal-serve", () => {
     assert.equal(m.mode, "eager");
     assert.deepEqual(await b.health(), { status: "ok", running: 0, queued: 0 });
   });
+
+  test("capabilities", async () => {
+    const c = await b.capabilities();
+    assert.equal(c.model, "basal-stub");
+    assert.ok(c.question_types.includes("extract") && c.endpoints.includes("/v1/capabilities"));
+    assert.equal(c.options.min, 2);
+    assert.ok(c.request.max_error.length > 0);  // (the stub's calibration certifies thresholds)
+  });
 });
 
 describe("errors", () => {
@@ -208,6 +216,25 @@ describe("errors through the whole response (a fetch of the test's own)", () => 
         (e) => e.status === status && e.kind === kind && e.retryable === retryable && e.detail === "x");
   });
 
+  test("a timeout longer than setTimeout's 24.8 days does not fire at once", async () => {
+    const later = async (_u, init) => {
+      await new Promise((r) => setTimeout(r, 30));
+      if (init.signal.aborted) throw init.signal.reason;
+      return new Response('{"status": "ok", "running": 0, "queued": 0}', { status: 200 });
+    };
+    assert.equal((await new Basal({ fetch: later, timeout: 40 * 86400 }).health()).status, "ok");
+  });
+
+  test("a 200 response without an answers object is a server error, not an empty result", async () => {
+    const q = { q: { type: "noul", instructions: "ok?" } };
+    for (const body of ["null", "{}", '{"answers": []}', '{"answers": null}', "[]", '"x"', '{"answers": "x"}'])
+      await assert.rejects(new Basal({ fetch: respond(body) }).decide("s", q),
+        (e) => e instanceof BasalError && e.kind === "server" && e.status === 200 && !e.retryable &&
+          e.detail === "the response has no answers" && e.body === JSON.stringify(JSON.parse(body)), body);
+    const ok = '{"model": "m", "answers": {}, "usage": {}}';  // (no question answered: still a response)
+    assert.deepEqual(await new Basal({ fetch: respond(ok) }).decide("s", q), {});
+  });
+
   test("a timeout that is not a number of seconds > 0 is refused; a fraction of a millisecond is rounded", async () => {
     for (const timeout of [0, -1, NaN, Infinity, "5", 5e9]) assert.throws(() => new Basal({ timeout }), RangeError, String(timeout));
     const ok = respond('{"status": "ok", "running": 0, "queued": 0}');
@@ -260,7 +287,7 @@ describe("request bodies (a recording fetch)", () => {
 describe("presets", () => {
   const fixture = JSON.parse(readFileSync(new URL("./presets_fixture.json", import.meta.url), "utf8"));
 
-  test("the question sets and the language guess are those of basal/presets.py", () => {
+  test("the question sets and the language guess are those of basal_sdk/presets.py", () => {
     assert.deepEqual(presetNames(), Object.keys(fixture.presets).sort());
     for (const name of presetNames())
       for (const lang of ["pl", "en"]) assert.deepEqual(presetQuestions(name, lang), fixture.presets[name][lang]);

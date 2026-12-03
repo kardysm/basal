@@ -80,7 +80,7 @@ def test_schema_leaves():
     assert [(p, k) for p, k, _ in leaves(schema)] == [
         ("number", "string"), ("seller.name", "string"), ("seller.vat_id", "string"), ("method", "enum"),
         ("risk", "enum"), ("paid", "boolean"), ("total", "number"), ("tags", "enum_list")]
-    with pytest.raises(ValueError, match="arrays are supported only with enum items"):
+    with pytest.raises(ValueError, match="its items are objects without properties"):
         list(leaves({"type": "object", "properties": {"lines": {"type": "array", "items": {"type": "object"}}}}))
 
 
@@ -132,6 +132,29 @@ def test_compress_threshold_and_keep_ratio():
     assert c["original_chars"] == len(state) and len(c["units"]) == 4 and abs(c["units"][0]["probability"] - 0.75) < 1e-6
     c = run(srv, {"state": state, "questions": {"ctx": dict(q, keep_ratio=0.2)}})["answers"]["ctx"]
     assert len(c["kept"]) == 1
+
+
+def test_compress_min_keep_is_at_least_0():
+    """min_keep keeps at least that many of the most probable units (0: none beyond the threshold), read with int() as
+    in 2.8 (2.0 and "2" are 2). A negative one is refused (422), as are true / false and a value int() cannot read.
+    Before, -1 kept every unit but one (order[:-1])."""
+    from basal.prompt import RequestError
+    state = "The order was placed on Monday. The weather was sunny. The total is 120 EUR. Our office has a cat."
+    srv = FakeServer(by_text(lambda s, o: 1 if o == "Yes" else 9))  # (every unit at P(yes) 0.1, below the threshold)
+    q = {"type": "compress", "instructions": "When was the order placed?"}
+
+    def kept(**kw):
+        return run(srv, {"state": state, "questions": {"c": dict(q, **kw)}})["answers"]["c"]["kept"]
+    assert kept(min_keep=0) == [] and len(kept()) == 1  # (the default: 1)
+    assert len(kept(min_keep=2)) == len(kept(min_keep=2.0)) == len(kept(min_keep="2")) == 2  # (as 2.8 reads them)
+    entries = srv.entries
+    for bad, said in ((-1, "min_keep must be at least 0, not -1"),
+                      (True, "min_keep must be a number of units, not true"),
+                      ("x", 'min_keep must be a number of units, not "x"'),
+                      ([1], "min_keep must be a number of units, not [1]")):
+        with pytest.raises(RequestError, match=re.escape(said)):
+            kept(min_keep=bad)
+    assert srv.entries == entries  # (refused before any engine call)
 
 
 def test_extract_choice_fields():
@@ -345,10 +368,58 @@ def test_parse_number_reads_a_polish_thousands_dot_and_stops_at_a_list():
     assert parse_number("2.500 zł", lang="pl") == 2500 and parse_number("-1.234", True, "pl") == -1234
     assert parse_number("2.500", lang="en") == 2.5 and parse_number("3.141") == 3.141   # English: a decimal point
     assert parse_number("2,5 zł", lang="pl") == 2.5 and parse_number("1.234.567", lang="en") == 1234567
-    assert parse_number("1, 2, 3") == 1 and parse_number("Rok 2024, 10 osób") == 2024    # ", " ends the number
+    assert parse_number("1, 2, 3") is None and parse_number("Rok 2024, 10 osób") is None    # ", " ends the number
     assert parse_number("1 234,56 zł") == 1234.56 and parse_number("1,234.56") == 1234.56
     from basal.calibrate import task_units
     q = {"type": "extract", "schema": {"type": "object", "properties": {"kwota": {"type": "number"}}}}
     state = "Faktura na kwotę 2.500 zł do zapłaty w ciągu 14 dni."
     assert task_units("e", q, {"kwota": "2.500"}, state) == [("kwota", ("number", 2500))]          # read as served
     assert task_units("e", q, {"kwota": "2.500"}, state, "en") == [("kwota", ("number", 2.5))]
+
+
+def test_an_engine_that_reads_fewer_options_builds_task_questions_within_them():
+    """An engine that reads at most max_codes option codes (Ollama: 20): an extract text field groups the lines of the
+    state into at most max_codes - 1 regions and caps its spans the same, so a document of more lines is answered
+    within the cap instead of refused for its option count; a rank question's top is checked against the cap before
+    any engine work. Before, the lines were grouped only above the prompt format's limit and the request got 422."""
+    from basal.prompt import RequestError
+    state = "\n".join(f"Line {i}: item {i}" for i in range(7)) + "\nInvoice no: FV/12"  # 8 lines
+    widths = []
+
+    def pref(s, o):
+        q = s.split("<user>")[-1]
+        if "Which line" in q:
+            return 9 if "FV/12" in o else 1
+        return 9 if o == "FV/12" else 1
+    stub = by_text(pref)
+
+    def engine(prompt, ids):
+        widths.append(len(ids))
+        return stub(prompt, ids)
+    srv = FakeServer(engine)
+    srv.backend.max_codes, srv.backend.max_codes_reason = 5, "a test cap"
+    schema = {"type": "object", "properties": {"number": {"type": "string"}}}
+    x = run(srv, {"state": state, "questions": {"x": {"type": "extract", "schema": schema}}})["answers"]["x"]
+    assert x["data"] == {"number": "FV/12"} and widths and max(widths) <= 5
+    rank_q = {"type": "rank", "instructions": "Does {candidate} fit?", "candidates": list("abcdefgh"), "top": 8}
+    entries = srv.entries
+    with pytest.raises(RequestError, match="top must be an integer from 0 to 5"):
+        run(srv, {"state": "Which letter?", "questions": {"r": rank_q}})
+    assert srv.entries == entries  # (refused before its requests ran)
+
+
+@pytest.mark.parametrize("text,lang,value", [
+    ("0.125 kg", "pl", 0.125), ("−0,125 kg", "pl", -0.125), ("2.500", "pl", 2500),
+    ("2.500", "en", 2.5), ("FV/2024/11", "pl", None), ("12 2024", "pl", None),
+    ("2 kg or 3 kg", "en", None), ("1 234 567,89 zł", "pl", 1234567.89),
+])
+def test_extract_one_unambiguous_number(text, lang, value):
+    assert parse_number(text, lang=lang) == value
+
+
+def test_sole_header_span_offers_missing_as_second_decision():
+    from basal.tasks import span_question, MISSING
+    state = "Invoice"
+    spans, q = span_question({"regions": [(0,len(state))], "lang": "en", "pre": ""}, "due_date", {}, state, "L0")
+    assert spans == [(0, len(state))]
+    assert list(q["criteria"]) == ["S0", MISSING]

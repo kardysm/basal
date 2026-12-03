@@ -153,7 +153,14 @@ def revision(srv, a):
 def facts(srv, a, mode):
     """What the options resolved to at start-up: calibration, prepared start-up, compile, attention, prompt, packages."""
     from .server import MODES
-    kind, quant, comp = MODES.get(mode, (None, None, False))
+    m = str(mode or "")
+    if m.startswith("llamagraph"):
+        kind, quant, comp = "graph", (m.split(".", 1)[1] if "." in m else None), True
+    elif m.startswith("mlx.metal"):
+        parts = m.split(".")
+        kind, quant, comp = "mlx", (parts[2] if len(parts) >= 3 else None), False
+    else:
+        kind, quant, comp = MODES.get(mode, (None, None, False))
     b = srv.backend
     cal = getattr(srv, "cal_file", None)
     fitted = (getattr(srv, "cal", None) or {}).get("fitted_on") or {}
@@ -486,7 +493,10 @@ class UI:
         if cache is not None:
             self.cache = cache.stats(blocking=False) or self.cache  # never waits for the engine's lock
         d = {
-            "now": round(time.time(), 3), "started": round(self.started, 3), "ready_at": round(self.wall0, 3),
+            # "now" on the rows' clock (wall0 + perf_counter): time.time() can disagree with it by a timer tick
+            # (Windows), and a row would then end after "now"
+            "now": round(self.wall0 + time.perf_counter() - self.perf0, 3), "started": round(self.started, 3),
+            "ready_at": round(self.wall0, 3),
             "uptime": round(up, 3),
             "status": {"state": "ready", "model": srv.name, "source": a.model, "revision": revision(srv, a),
                        "mode": self.mode, "version": self.version, "think": getattr(a, "think", "off"),

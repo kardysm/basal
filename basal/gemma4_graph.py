@@ -32,6 +32,7 @@ Attention is causal for text; the bidirectional attention of image tokens (use_b
 not used here, since this path takes text only (media run in the eager backend).
 """
 from collections import namedtuple
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -80,12 +81,26 @@ def is_gemma4_dir(model_dir, strict=False):
         return False
 
 
+
+
+@lru_cache(maxsize=None)
+def _smem(index):
+    return torch.cuda.get_device_properties(index).shared_memory_per_block_optin
+
+
 def supports(model):
     """None if this forward runs the model, else why not (the MoE layers of 26B-A4B are not ported)."""
     if not is_gemma4(model):
         return "not a Gemma 4 model"
     if getattr(text_model(model).config, "enable_moe_block", False):
         return "Gemma 4 MoE layers (26B-A4B) are not in the CUDA graph engine; use --mode eager or vllm"
+    cfg = text_model(model).config
+    if getattr(cfg, "hidden_activation", "gelu_pytorch_tanh") != "gelu_pytorch_tanh":
+        return "the Gemma graph requires the gelu_pytorch_tanh activation; use --mode eager"
+    if getattr(cfg, "attention_bias", False):
+        return "the Gemma graph requires bias-free attention projections; use --mode eager"
+    if set(cfg.layer_types) - {"full_attention", "sliding_attention"}:
+        return "unrecognized Gemma attention layer type; use --mode eager"
     return None
 
 
@@ -101,9 +116,11 @@ def _compile(fn):
     cached, so another process can time it again: basal-omni-1.0-mini on an H100, 2.3.3, two runs on fresh compile
     caches differed in 485 of 840 identity readouts (top answer in 7), a cold and a warm cache in 400 (top answer in
     4; 22 Oct). In this mode every such kernel has one config, chosen without timing. Set per compile: Dynamo resets the
-    global switch after every frame it traces (it restores torch.use_deterministic_algorithms, which sets it)."""
-    import os
-    return torch.compile(fn, options={"deterministic": os.environ.get("TORCHINDUCTOR_DETERMINISTIC", "1") == "1"})
+    global switch after every frame it traces (it restores torch.use_deterministic_algorithms, which sets it).
+    Pointwise kernels too (engine.compile_untimed): deterministic mode left them timed, and two cold starts of a dual
+    model picked other block shapes for 17 of 36 of them and answered its long rank requests differently."""
+    from .engine import compile_untimed
+    return compile_untimed(fn)
 
 
 def _flex_attention():
@@ -153,6 +170,15 @@ def _pack(sel):
     cols = torch.arange(n, device=sel.device)[None]
     idx = torch.where(sel, cols, n).sort(1).values.clamp(max=n - 1)
     return sel.sum(1).to(torch.int32)[None, None], idx.to(torch.int32)[None, None]
+
+
+def _pack_rows(sel):
+    """_pack per row: a [rows, query blocks, key blocks] selection -> the counts [rows, 1, n] and the key blocks
+    [rows, 1, n, n], selected first, ascending."""
+    n = sel.shape[-1]
+    cols = torch.arange(n, device=sel.device)
+    idx = torch.where(sel, cols, n).sort(-1).values.clamp(max=n - 1)
+    return sel.sum(-1).to(torch.int32)[:, None], idx.to(torch.int32)[:, None]
 
 
 def _pre(h, P, C, cos, sin, kb=None, vb=None, pk=None, pv=None):
@@ -207,7 +233,7 @@ class Gemma4Graph:
     # parts: 33 GB in the pool, out of memory before warm-up ended, 2026-10-20)
     SCORES = 2 ** 26
     BLOCK = 128   # "flex": block size of the block masks
-    SMEM = None   # shared memory per block of the GPU (flex's tiles, _flex)
+
     global_attn = "flex"  # the kernel of the global layers' plain rows (--global-attn)
 
     def __init__(self, model, kernels="math", compile=False, merge=False, fp8=None, fp8_bf16_layers=0, nvfp4_amax=None,
@@ -221,7 +247,7 @@ class Gemma4Graph:
         self.softcap = getattr(cfg, "final_logit_softcapping", None)
         dev = lm.embed_tokens.weight.device
         if dev.type == "cuda":
-            Gemma4Graph.SMEM = torch.cuda.get_device_properties(dev).shared_memory_per_block_optin
+            _smem(dev.index if dev.index is not None else torch.cuda.current_device())
         self.own = [not layer.self_attn.is_kv_shared_layer for layer in self.layers]
         assert all(self.own[: sum(self.own)]), "layers with their own keys and values come first"
         self.n_kv = sum(self.own)
@@ -285,8 +311,8 @@ class Gemma4Graph:
         if compile or self.flex:  # flex: uncompiled code calls one compiled flex_attention (_flex_attention), an
             # entry per mask kind, head size and rows-only pass: 13 for mini's long states, past the default 8, after
             # which flex_attention runs its unfused reference (fast-nocompile, 2026-10-20)
-            import torch._dynamo as dynamo
-            dynamo.config.cache_size_limit = 64
+            from .engine import compile_set
+            compile_set("dynamo", cache_size_limit=64)
         self.args = self._layer_args()
         # one compiled function per layer part, with automatic dynamic shapes (a static compile, then the dimensions
         # that change: rows and tokens). The whole forward compiled as one graph took 15+ minutes of start-up on mini
@@ -516,7 +542,7 @@ class Gemma4Graph:
         in both layer types (sm_120 probe, 2026-10-20: d512 bf16 32 x 32 x 1 stage 0.44 ms against math's 3.13;
         fp32 32 x 32 x 1 stage needed 131 KB)."""
         opts = {"FORCE_USE_FLEX_ATTENTION": True}
-        small = (Gemma4Graph.SMEM or 1 << 30) < 160 * 1024
+        small = q.device.type == "cuda" and _smem(q.device.index) < 160 * 1024
         fp32 = q.dtype == torch.float32
         if fp32 and small:
             opts.update(BLOCK_M=16, BLOCK_N=16, num_stages=1)
@@ -672,14 +698,38 @@ class Gemma4Graph:
             out["pos"] = F.pad(pos, (0, Bk))
         return out
 
-    def _rows_block(self, rop, R, L, t):
-        """Block mask of the readout rows (rop: their positions, padded) of plain causal rows of length L."""
+    def _twoway_block(self, L, twl):
+        """FlexAttention block mask of plain rows of length L in a global layer where every query of row b also sees
+        the keys up to twl[b] (a two-way row: its last real token; a prefix-bidirectional model's row: the last token
+        of its state prefix; -1: causal): key block j is visible from query block i when j <= i or it starts at or
+        before twl[b], and full (no mask evaluated) when j < i or it ends at or before twl[b]. Built from twl inside
+        the forward, so a captured graph computes the lists of each replay's rows."""
+        from torch.nn.attention.flex_attention import BlockMask
+        Bk = self.BLOCK
+        n = -(-L // Bk)
+        blk = torch.arange(n, device=twl.device)
+        d = blk[:, None] - blk[None]                                     # [n, n]: query block - key block
+        tw = twl[:, None, None]
+        vis = (d >= 0)[None] | (blk * Bk <= tw)                          # [rows, n, n]
+        full = (d >= 1)[None] | ((blk + 1) * Bk - 1 <= tw)
+
+        def mod(b, h, q, kv):
+            return (q >= kv) | (kv <= twl[b])
+        return BlockMask.from_kv_blocks(*_pack_rows(vis & ~full), *_pack_rows(full), BLOCK_SIZE=Bk, mask_mod=mod,
+                                        seq_lengths=(L, L))
+
+    def _rows_block(self, rop, R, L, t, twl=None):
+        """Block mask of the readout rows (rop: their positions, padded) of plain causal rows of length L; twl: the
+        two-way part of each row in a global layer (_twoway_block)."""
         W = self._window(t)
 
         def mod(b, h, q, kv):
             p = rop[b, q]
             return (p >= kv) & (p - kv < W) if W else p >= kv
-        return self._dense_block(rop.shape[0], R, L, mod, rop.device)
+
+        def mod_tw(b, h, q, kv):
+            return (rop[b, q] >= kv) | (kv <= twl[b])
+        return self._dense_block(rop.shape[0], R, L, mod if twl is None or W else mod_tw, rop.device)
 
     def _tree_block(self, tm, pads, S, P, t, R=None, off=0):
         """Block mask of pass 2 (the TreeMask of basal/lean.py: root tokens per row, block of every branch token,
@@ -745,27 +795,31 @@ class Gemma4Graph:
     def _masks(self, kernels, L, pos, prefix, mask, ro, pads, twl=None):
         """The attention masks of one forward per layer type, for every query and for the readout rows ro: boolean
         masks for "math", block masks for "flex" (reading pads), ("fa3", window) for FlashAttention 3 over plain
-        rows. twl: the two-way rows of plain rows (_plain_masks; the global layers then need the math kernel)."""
+        rows. twl: the two-way part of plain rows (_plain_masks; in global layers with the flex kernel _twoway_block)."""
         from .lean import TreeMask
         dev, types = pos.device, set(self.types)
         math = [t for t in types if kernels[t] == "math"]
         flex = [t for t in types if kernels[t] != "math"]  # fa3: FlashAttention 3 for every query of plain rows
         m_all, m_ro = {}, {}
         if prefix is None:
-            if twl is not None and any(kernels[t] != "math" for t in types if self._window(t) is None):
-                raise ValueError("two-way rows need the math kernel in the global layers")
+            if twl is not None and any(kernels[t] == "fa3" or self.global_attn == "triton"
+                                       for t in types if self._window(t) is None):
+                raise ValueError("two-way rows need the math or flex kernel in the global layers")
             if math:
                 m_all = self._plain_masks(L, pos, dev, twl)
                 m_ro = self._plain_masks(L, ro, dev, twl) if ro is not None else {}
             for t in flex:
+                tw = twl if self._window(t) is None else None  # the sliding-window layers stay causal
                 if kernels[t] == "fa3":
                     m_all[t] = ("fa3", self._window(t))
                 elif self.global_attn == "triton" and self._window(t) is None:
                     m_all[t] = ("t512",)
+                elif tw is not None:
+                    m_all[t] = self._twoway_block(L, tw)
                 else:
                     m_all[t] = self._plain_block(L, t, dev)
                 if ro is not None:
-                    m_ro[t] = self._rows_block(pads["ro"], ro.shape[1], L, t)
+                    m_ro[t] = self._rows_block(pads["ro"], ro.shape[1], L, t, tw)
             return m_all, m_ro
         lens = {self.types[i]: prefix[i][0].shape[2] for i in range(self.n_kv)}  # root keys per layer type
         P = max(lens.values())                     # the root (its global layers keep every key)
@@ -845,8 +899,9 @@ class Gemma4Graph:
         (K, V) buffers [b, kv heads, L, d] that receive the keys and values (pass 1); ro [b, R]: readout positions ->
         [b, R, D] (None: [b, L, D]); between(i) before layer i (the long lane: uncompiled, one layer at a time).
         compiled: through the compiled forward (when the engine compiles; shapes without a graph run uncompiled).
-        twl [b]: per row its last real token when it is read two-way, else -1 (a model trained with two-way
-        reading; the global layers' kernel is then math)."""
+        twl [b]: per row the last token its global layers read both ways (a two-way row: its last real token; a
+        prefix-bidirectional model: the last token of the state prefix), else -1; the global layers' kernel is then
+        math or flex (_twoway_block)."""
         L = ids.shape[1]
         pos = torch.arange(L, device=ids.device)[None].expand(ids.shape[0], L)
         compiled = compiled and between is None

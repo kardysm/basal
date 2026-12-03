@@ -33,7 +33,7 @@ def test_a_folder_calibration_of_another_model_warns(tmp_path, monkeypatch, caps
     srv = Server(parser().parse_args(["--mode", "eager", "--model", "merged"]))
     out = capsys.readouterr().out
     assert "warning: CALIBRATION.json" in out and said in out and srv.cal_foreign
-    assert srv.cal["thresholds"] == SHIPPED["thresholds"]  # (served as it is: a warning, not a refusal)
+    assert "thresholds" not in srv.cal and srv.cal_unvalidated
 
 
 def test_strict_calibration_refuses_it(tmp_path, monkeypatch):
@@ -73,3 +73,40 @@ def test_a_shipped_file_follows_the_model_files_across_a_revision(tmp_path, monk
     cal = json.loads(shipped)
     assert foreign_calibration(cal, str(hub[R2]), hub[R2]) is None
     assert f"the served revision is {R2[:12]}" in foreign_calibration(cal, str(hub[R2]), hub[R2], "gguf")
+
+
+DUAL = {"prompt": 2, "two_way": True,
+        "dual": {"modes": {"prefix_header": {"prefix_bidir": True, "layout": "header", "header_k": 4}}}}
+
+
+@pytest.mark.parametrize("fitted,warns", [({"model": "Remek/basal-2.0-mini"}, True), (None, False)])
+def test_a_dual_models_prefix_file_is_checked_as_its_main_file(tmp_path, monkeypatch, capsys, fitted, warns):
+    """A dual model's file for its prefix reading (CALIBRATION.header.json, the temperatures of requests of several
+    questions) in its own folder: fitted on another model, it warns as the main file does (--strict-calibration
+    refuses it); its own starts quietly."""
+    md = model(tmp_path, monkeypatch, SHIPPED, DUAL)
+    header = dict(SHIPPED, layout="header", **({"fitted_on": fitted} if fitted else {}))
+    (md / "CALIBRATION.header.json").write_text(json.dumps(header), encoding="utf-8")
+    srv = Server(parser().parse_args(["--mode", "eager", "--model", "merged"]))
+    out = capsys.readouterr().out
+    assert srv.dual and srv.cal_prefix is not None and srv.cal_foreign is None
+    assert "warning: CALIBRATION.json" not in out
+    assert ("warning: CALIBRATION.header.json" in out) == warns
+    assert ("fitted on Remek/basal-2.0-mini" in out) == warns
+    assert bool(getattr(srv, "cal_prefix_foreign", None)) == warns
+    assert ("thresholds" in srv.cal_prefix) is (not warns)
+    assert srv.cal["thresholds"] == SHIPPED["thresholds"]
+    if warns:
+        with pytest.raises(SystemExit, match="CALIBRATION.header.json"):
+            Server(parser().parse_args(["--mode", "eager", "--model", "merged", "--strict-calibration"]))
+
+
+def test_verified_local_content_detects_edit_between_samples(tmp_path):
+    from basal.server import model_content_id
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(bytes(8 << 20))
+    first = model_content_id(tmp_path)
+    with weights.open("r+b") as f:
+        f.seek(2 << 20)
+        f.write(b"1")
+    assert model_content_id(tmp_path) != first

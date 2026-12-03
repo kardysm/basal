@@ -13,28 +13,29 @@ benchmarking a GPU.
 | `fast-nocompile` | same without compilation (start-up in seconds instead of minutes) | any CUDA GPU |
 | `fp8` | the `-FP8` ModelOpt checkpoints natively; bf16 weights quantised to FP8 at load time (torchao) | GPUs with FP8 (sm89+): Hopper, Blackwell |
 | `nvfp4` | `fast` with bf16 weights quantised to NVFP4 at load time (torchao, experimental; costs accuracy; not the basal-1.5 / 1.0 `-NVFP4` checkpoints) | Blackwell |
-| `vllm` | vLLM backend, readout from the option codes' log-probabilities; bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only), and the basal-1.5 / 1.0 `-NVFP4` checkpoints; `--vllm-preset deterministic` for repeatable answers, basal-omni media with `--media on` ([OMNI.md](OMNI.md#vllm---mode-vllm)) | CUDA GPUs supported by vLLM |
+| `vllm` | vLLM backend, readout from the option codes' log-probabilities; bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only), and the basal-1.5 / 1.0 `-NVFP4` checkpoints; Qwen3.5 models' block-FP8 ports (experimental, [QUANTIZATION.md](QUANTIZATION.md#qwen35-in-block-fp8-with-vllm-experimental-30)); `--vllm-preset deterministic` for repeatable answers, basal-omni media with `--media on` ([OMNI.md](OMNI.md#vllm---mode-vllm)) | CUDA GPUs supported by vLLM |
 | `sglang` | SGLang backend, same readout | CUDA GPUs supported by SGLang |
 | `eager` | plain PyTorch reference; `--device cuda\|mps\|cpu` (default: `BASAL_DEVICE`, else CUDA, else Apple Silicon, else CPU) | any GPU, Apple Silicon (MPS) or CPU |
 | `fast-exit` | `fast` + trained early-exit heads, exit policy chosen per request | models that ship `exit_heads/` (basal-1.0 only) |
-| `mlx` *(default on Apple Silicon with `basal[mlx]`)* | Apple Silicon with MLX / mlx-lm: the `-MLX-8bit` ports or bf16 weights; shared-prefix KV cache (opt-in `--mlx-packed`: short Llama groups as one packed forward, [QUANTIZATION.md](QUANTIZATION.md#mlx-apple-silicon)); opt-in `--state-cache-gb N` / `--prefix-cache on` across requests, as on the CUDA graph engine ([HARDWARE.md](HARDWARE.md#apple-m4-state-cache-on---mode-mlx)) | Apple Silicon |
+| `mlx` *(default on Apple Silicon with `basal-engine[mlx]`)* | Apple Silicon with MLX / mlx-lm: the `-MLX-8bit` ports or bf16 weights; shared-prefix KV cache (opt-in `--mlx-packed`: short Llama groups as one packed forward, [QUANTIZATION.md](QUANTIZATION.md#mlx-apple-silicon)); opt-in `--state-cache-gb N` / `--prefix-cache on` across requests, as on the CUDA graph engine ([HARDWARE.md](HARDWARE.md#apple-m4-state-cache-on---mode-mlx)) | Apple Silicon |
 | `mlx-q8` | `mlx` with 8-bit weights made from bf16 at load time (about half the memory, not faster) | Apple Silicon |
 | `mps` | the PyTorch engine without CUDA graphs: SOAM packing + token-budget batching; on the Mac's GPU, or on the CPU (`--device cpu`, the default without MPS), where a request's state runs once instead of once per prompt as in `eager` | Apple Silicon, CPU |
-| `gguf` | a GGUF file in process through llama.cpp (`--gguf <file>`, extra `basal[gguf]`) | Apple Silicon (Metal), CUDA, CPU |
+| `gguf` | a GGUF file in process through llama.cpp (`--gguf <file>`, extra `basal-engine[gguf]`) | Apple Silicon (Metal), CUDA, CPU |
 | `strix` *(experimental, community-maintained)* | basal-1.5 / basal-2.0 (Llama architecture): PyTorch + Triton kernels written for gfx1151: flash attention over the packed prefix trie, gate / up + SwiGLU fused, matmuls with the bias and residual add in the epilogue, all rows of a batch in one sequence (bf16; [HARDWARE.md](HARDWARE.md#amd-strix-halo-experimental-community-maintained), [benchmarks](benchmarks/STRIX_HALO.md)) | AMD Strix Halo (ROCm + Triton); measured only there |
 | `ollama` | the basal server in front of Ollama (GGUF ports; `--ollama-model`, `--ollama-url`) | anything Ollama runs on |
 | `llamacpp` | the basal server in front of `llama-server` (GGUF ports; `--llamacpp-url`) | anything llama.cpp runs on |
-| `tpu` *(experimental, community-maintained)* | JAX / XLA on one TPU chip: SOAM packing, one compiled program per shape, `--max-len` (extra `basal[tpu]`, [install](INSTALL.md#google-tpu-experimental-community-maintained)) | Google TPU (v5e measured) |
+| `tpu` *(experimental, community-maintained)* | JAX / XLA on one TPU chip: SOAM packing, one compiled program per shape, `--max-len` (extra `basal-engine[tpu]`, [install](INSTALL.md#google-tpu-experimental-community-maintained)) | Google TPU (v5e measured) |
 
-- Without `--mode`: `fast` on CUDA, `mlx` on Apple Silicon (`mps` without `basal[mlx]`), `tpu` on a TPU VM with
-  `basal[tpu]`, `eager` otherwise. On a CPU, `--mode mps` computes a request's state once for all its prompts and is
-  faster for requests with several questions or option orders; `eager` stays the default there (the reference path).
+- Without `--mode`: `fast` on CUDA, `mlx` on Apple Silicon (`mps` without `basal-engine[mlx]`), `tpu` on a TPU VM with
+  `basal-engine[tpu]`, `eager` otherwise. On a CPU, `--mode mps` computes a request's state once for all its prompts and
+  is faster for requests with several questions or option orders; `eager` stays the default there (the reference path).
 - **Qwen3.5 models (Gated DeltaNet layers)**, such as basal-omni-pico: `fast` and `fast-nocompile` serve them since 2.4
   (2.3.2 refused them): the graph engine keeps each request state's recurrent state beside its keys and values and
   continues every question from it (one row per question and option order in the branch pass), with fla
   (flash-linear-attention) for the Gated DeltaNet layers. Without `--mode` they run `fast` on sm90 and sm120 when
   fla is importable, `eager` elsewhere (checked on the H100 and the
-  [RTX 5060 Ti](HARDWARE.md#basal-omni-pico-on-rtx-5060-ti-sm120-native-windows)). fla picks each kernel's launch
+  [RTX 5060 Ti](HARDWARE.md#basal-omni-pico-on-rtx-5060-ti-sm120-native-windows)). `eager` on the CPU or Apple
+  Silicon runs the Gated DeltaNet layers in PyTorch whether fla is installed or not. fla picks each kernel's launch
   config by timing, and a different pick rounds differently: on the H100 80 GB and the RTX PRO 6000 Blackwell `fast` and
   `eager` take configs recorded on that GPU instead (the ready line says `fla configs pinned`), so every start gives
   the same answers. On another GPU the first start times them (`fla configs timed`) and keeps its picks in
@@ -54,8 +55,17 @@ benchmarking a GPU.
   1,700 held-out decisions against eager float32: with five questions per state the same top answer on 99.39% (8,500
   readouts, 52 changed) against eager bf16's 99.51% (42); single questions 99.71%, two option orders 99.65%, both
   99.46%, within 0.1 pt of eager bf16's. No speed was measured for it. `--mode vllm` and `--mode gguf` serve Qwen3.5 models
-  too. Other models with recurrent-state layers (Qwen3-Next, Mamba and other hybrids) are refused by every
+  too. `--mode vllm` also serves their port in Qwen's block-FP8 format, the FP8 for Qwen3.5 while the CUDA graph engine
+  has none (3.0, experimental): it saves memory (a 4B model's weights 4.7 instead of 7.9 GiB), is not faster at 4B, and
+  changes more decisions than bf16 (the top answer on 1.4% of them; 1.57 points fewer `noul` decisions automated at
+  the 5% target), so not for decisions that must match bf16; the port, its calibration and the kernels vLLM picks for
+  it: [QUANTIZATION.md](QUANTIZATION.md#qwen35-in-block-fp8-with-vllm-experimental-30). Other models with recurrent-state layers (Qwen3-Next, Mamba and other hybrids) are refused by every
   shared-prefix engine and run `eager` without `--mode`.
+  - **`--mode eager` is a correctness fallback for Qwen3.5, not a serving mode.** It reads every prompt on its own
+    (no shared prefix), so it answers about 30 to 40 times fewer decisions per second than `fast`: on an H100 with the
+    Qwen3.5 2B, 4B and 9B base checkpoints (uncalibrated stand-ins, reqs254), 1.4, 0.8 and 0.6 decisions/s at one
+    client against 52.5, 24.0 and 18.1 with `fast`, with a p90 of 26 to 58 s per request, and no more at 8 clients.
+    Serve them with `fast` where fla runs; use `eager` to check answers or where nothing else runs.
 - **`--mode fp8` below compute capability 8.9** (Ampere, e.g. RTX 3090 / A100) stops before loading the model (2.3.2;
   before, torchao failed after the load): serve bf16 with `--mode fast` there.
 - **basal-omni (Gemma 4) in `eager`** (2.3): the engine's own Gemma 4 forward: a request's state (and media) once,
@@ -85,7 +95,9 @@ benchmarking a GPU.
   K orders). Measure first whether it helps your model and data with `basal-bench --order-check` (below).
 - **SOAM** (`--soam on`, default; off for a two-way model, below): every question and option order of a request is one
   packed row over the state.
-  `--soam off` restores the per-question path of basal-1.0 (same answers in fp32). See [SOAM.md](SOAM.md).
+  `--soam off` restores the per-question path of basal-1.0 (same answers in fp32). See [SOAM.md](SOAM.md). With
+  `--orders 1` as well, the CUDA graph engine shares no prefix and caches none: `--state-cache-gb`, `--prefix-cache
+  on` and `--state-cache-dir` are then not used, and the start-up prints one warning naming those given.
 - **Start-up**: `fast` compiles and captures CUDA graphs for all input shapes before accepting requests (several
   minutes the first time, about half with a warm compile cache). A request with several branches (option orders,
   questions, `multi` labels) runs in two exact passes: the state once, keeping its keys and values, then all branches
@@ -100,8 +112,11 @@ benchmarking a GPU.
   the model's architecture (config.json; fine-tunes of one architecture share it), the mode, dtype and attention. The
   other engine flags are not in the key: preparing again with other flags adds their kernels to the same directory
   (one `inductor*.bin` per flag set, all loaded), and a start with flags it was not prepared with compiles what it
-  lacks. A model may ship its own under `prepared/<key>/`. Then the server compiles nothing it has not seen
-  and picks the same kernels in every start; CUDA graphs are still captured. `--prepared off` compiles as before;
+  lacks. A model may ship its own under `prepared/<key>/`. The basal models ship them for two GPUs: the H100 80GB HBM3
+  and, for the models released with 3.0, the RTX PRO 6000 Blackwell Max-Q. The key names the GPU exactly, so any other
+  GPU, the H100 PCIe or NVL and the other RTX PRO 6000 editions included, compiles at its first start (and keeps that
+  compiled code for the next ones). Then the server compiles nothing it has not seen and picks the same kernels in
+  every start; CUDA graphs are still captured. `--prepared off` compiles as before;
   `--prepared <dir>` loads that directory or refuses to start. Compiled kernels are code the compiler cache runs, so
   the ones a Hugging Face repository ships load only for trusted publishers: `BASAL_PREPARED_TRUST` (comma-separated
   owners, `*` for every one; default `Remek`). A local model directory, `--prepared <dir>` and what `basal-prepare`
@@ -109,6 +124,10 @@ benchmarking a GPU.
 - **Batching**: concurrent requests are batched into the same forward passes and every request is answered as soon as
   its passes are read out. Under load the server waits up to `--batch-window-ms` (default 3) for as many requests as
   the previous batch had; an idle server answers at once. `--max-batch` and `--wait-ms` control batching further.
+  basal-omni (Gemma 4) on the Apple GPU (`--mode eager` or `mps`) runs one request per engine call instead: batching
+  there bought no throughput, and its larger forwards grew the GPU memory PyTorch keeps cached until a 24 GB Mac
+  swapped (4 requests in flight took 6-11x as long as one at a time). Requests in flight together are then answered
+  as each is alone, byte for byte.
 - **`--deterministic`**: answers do not depend on load or on the other requests: every request runs in its own
   forward passes, never batched with others, with deterministic kernels (FP8 checkpoints: GEMMs with full
   accumulation). Costs about 4% of the throughput under load with one option order; in-process engines only
@@ -140,8 +159,9 @@ benchmarking a GPU.
   such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused) and without
   `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA graph
   engine (`fast`, `fast-nocompile`: every prompt a plain row of its own, the math kernel in the global layers; not
-  with `--batches compact`, `--lean`, `--template-prefix` or `--long-lane`). `--reread` is refused too: it reads the
-  state twice (the state_twice layout), which a two-way model was not trained on. `/v1/models` reports the limits.
+  with `--batches compact`, `--lean`, `--template-prefix`, `--long-lane` or `--global-attn triton`). `--reread` is
+  refused too: it reads the state twice (the state_twice layout), which a two-way model was not trained on.
+  `/v1/models` reports the limits.
 - **Isolated options** (basal.json `"option_isolation": true`, a Gemma 4 model trained so): each option is read in a
   block of its own, after the state and the question but not after the other options, and every block starts at the
   same position; the answer reads all the blocks. The options are then read as a set: apart from its code, an option's
@@ -159,7 +179,8 @@ benchmarking a GPU.
   `auto` = on):
   - `--batches compact`: single prompts packed back to back into one row (FA3 varlen), graphs per token count, no
     padding to bucket lengths or row counts. On other sm80+ GPUs `--batches compact` runs them through torch's varlen
-    attention (Llama models; `auto` keeps them off there), and basal-omni on Blackwell workstation GPUs through flex
+    attention (Llama models; on torch 2.11 too since 3.0; `auto` keeps them off there), and basal-omni on Blackwell
+    workstation GPUs through flex
     block masks (2.5; faster, but its answers differ from the default rows':
     [OMNI.md](OMNI.md#what-the-engine-does-differently-for-gemma-4)). basal-2.0-mini on an RTX 4060 Ti 16 GB, against
     `--batches default`: single questions 66.8 -> 109.4 decisions/s (template prefix on), the same top answer on 58
@@ -184,15 +205,15 @@ benchmarking a GPU.
   - `--template-prefix on`: the chat template, system prompt and user header of every prompt language are computed
     once at start-up; compact rows run only their own tokens over them (off for basal-2.0 4.5B, see the quick start).
   - `--scheduler on`: requests longer than `--long-tokens` (2,048) wait in a backlog and join engine calls in
-    highest-response-ratio order, at most 8,192 of their tokens per call. It trades long-request latency (about +7% p50)
-    for short-request latency; `--scheduler off` serves in arrival order.
-  - `--long-lane auto|on|off` (2.8: `auto` is the default): requests longer than `--long-tokens` run in a lane of their
-    own, one decoder layer at a time, and give the GPU to the batches of short requests between layers. With mixed
-    traffic a short request then no longer waits for a long document. On a GB10 (basal-2.0-4.5B, 32k-token states every
-    3 s and two short requests a second), short p50 was 23.4 s without the long lane and 0.33 s with it (measured by
-    Dariusz Koryto, @dkoryto). On an RTX PRO 6000 Blackwell (basal-omni-1.0-mini, `--mode fast`, 60k-token states
-    every 3 s, two short requests a second), short p50 was 3.9 s with `off` and 0.17 s with `auto`. The long requests
-    pay for it: their p50 went from 3.3 s to 21 s. The long lane reads one long state at a time, uncompiled and
+    highest-response-ratio order, at most 4,096 of their tokens per call (3.0; 8,192 before). It trades long-request
+    latency (about +7% p50) for short-request latency; `--scheduler off` serves in arrival order.
+  - `--long-lane auto|eager|on|off` (2.8: `auto` is the default): requests longer than `--long-tokens` run in a lane
+    of their own, one decoder layer at a time, and give the GPU to the batches of short requests between layers. With
+    mixed traffic a short request then no longer waits for a long document. On a GB10 (basal-2.0-4.5B, 32k-token states
+    every 3 s and two short requests a second), short p50 was 23.4 s without the long lane and 0.33 s with it
+    (measured by Dariusz Koryto, @dkoryto). On an RTX PRO 6000 Blackwell (basal-omni-1.0-mini, `--mode fast`, 60k-token
+    states every 3 s, two short requests a second), short p50 was 3.9 s with `off` and 0.17 s with `auto`. The long
+    requests pay for it: their p50 went from 3.3 s to 21 s. The long lane reads one long state at a time, uncompiled and
     yielding to the short batches (about 6 s each there against 3 s in the main lane), so a sustained stream of long
     states above its pace queues up. Where long requests matter as much as short ones, `--long-lane off`.
     `auto` gives a long request the long lane only while another request is in flight: a
@@ -202,6 +223,48 @@ benchmarking a GPU.
     `--lanes`, Qwen3.5 without `--long-lane-gdn on`) and with `--deterministic`. If its engine call fails, its requests
     and later long ones go to the main lane, and the error is logged once. `on`: every long request; `off`: the main
     lane only, as before 2.8.
+  - **3.0: `auto` keeps long requests that fit the main lane's graphs in the main lane while no short request waits
+    there.** The long lane is one engine call at a time, uncompiled, so under concurrent long requests 2.8's `auto` left
+    the GPU mostly idle. basal-omni-1.0-mini, reqs254 at 8 clients: on an H100 19.6 decisions/s against 37.5 for one
+    client (the main lane busy 13% of the time), on an RTX PRO 6000 7.5 against 31.0. Now a long request within the
+    longest plain graph (8,192 tokens for basal-omni-1.0-mini, 3,072 for Gemma 4 31B) goes to the main lane unless a
+    short request is waiting there, and the scheduler takes at most 4,096 of its tokens per call: 33.7 decisions/s at
+    8 clients on the H100 (90% of one client), 27.2 on the RTX PRO 6000 (88%).
+    - **The trade-off: a short request may wait behind one main-lane call of a fitting long request.** At 8 clients a
+      short single question waited 0.74 s median (p90 1.83 s) on the H100 against 0.02 s (0.12 s) with 2.8's rule, and
+      0.78 s (1.84 s) against 0.04 s (0.72 s) on the RTX PRO 6000. Next to one client sending 3k-7k-token states, it
+      answered in 0.11 s median (0.16 s p90) on the H100 against 0.02 s (0.02 s), and in 0.19 s (0.28 s) against
+      0.04 s (0.05 s) on the RTX PRO 6000; the long client got 2.9 and 2.8 times as many answers. Chunked prefill in
+      the main lane would remove that wait (not in 3.0). Longer documents keep the long lane: next to a client sending
+      8k-32k-token states, the short question answered as fast as before.
+    - **Answers:** under concurrency these requests are now answered by the main lane's graphs, the path a single
+      client gets, so their answers change in the last digits, toward the one-client answers.
+    - **`eager`** is 2.8's `auto`: every long request takes the long lane under load. Choose it where short requests
+      must stay fastest next to long ones and the throughput of the long ones matters less.
+  - **Which lane serves a long request can change its probabilities beyond rounding.** The long lane's uncompiled,
+    layered forward and the main lane's graphs compute differently in bf16; under concurrency the lane depends on the
+    load. On the uncalibrated Gemma 4 31B (H100), the same 27 decision requests differed by up to 0.21 in a probability
+    between the two (their top answers the same). For reproducible evaluation runs, send the requests from one client
+    (each is then answered by the main lane, as with `--long-lane off`), or serve with `--deterministic`.
+  - **Out of GPU memory in the long lane** (3.0): a long state that does not fit beside the main lane's work (Gemma 4
+    31B, 33k tokens, on an 80 GB H100) goes to the main lane, which computes it in chunks; before, it failed with 503
+    (every such request under load). The long lane stays on; the first time is logged in one line.
+  - **On larger models a long request in the long lane can take tens of seconds under load**, while short requests
+    stay faster. The long lane reads one request at a time, uncompiled, layer by layer, and gives way to the main
+    lane's batches. Gemma 4 12B on an H100 (an uncalibrated stand-in), reqs254 at 8 clients, three runs of 180 s with
+    `auto`: 7.1 to 7.4 decisions/s against 8.0 for one client, short single questions 2.6 to 5.9 s median, and a long
+    request sent to the long lane waited 31 to 35 s at p90, up to 144 s. In one run of 60 s each, `--long-lane off`
+    capped that tail (long requests waited up to 18 s) and cost the short ones (7.2 s median against 1.8 s with `auto`)
+    and some throughput (7.1 against 8.4 decisions/s); `eager` made it longer (up to 61 s, 4.1 decisions/s). A faster
+    long lane (graphs per layer) would shorten it; not in 3.0.
+  - **A long request waits at most about 30 s for the GPU** (3.0). Both lanes queue their work on the GPU in order,
+    so under a full main queue each long-lane layer waited behind the main lane's calls queued before it, and a long
+    request advanced about one layer per main-lane call: Gemma 4 31B on an RTX PRO 6000 at 32 clients, 29 of 1,000
+    requests waited 300 to 596 s while the others were answered in about 2 s. Now, once a long-lane request has
+    waited 30 s, its lane's engine call holds the GPU until it ends: it no longer gives way between layers, and the
+    main lane starts no engine call meanwhile (the calls already running finish first). Short requests then wait for
+    that call, as with `--long-lane off`, and keep their order. The answers do not change: each lane computes as
+    before, only when.
   - Answers are not bit-identical to engine v1.5.0's (other GEMM row counts); `--deterministic` stays reproducible on a
     given GPU.
 - **Kernels of the CUDA graph engine** (`fast`, `fast-nocompile`, `fp8`, `nvfp4`, `fast-exit`):
@@ -215,17 +278,25 @@ benchmarking a GPU.
     `--deterministic` does, because it runs one request per forward.
   - Opt-in, off by default: `--compile-scope layer` (each decoder layer compiled instead of the whole model: about
     half the start-up on basal-2.0, single questions up to 2-3% slower on an RTX 4060 Ti, probabilities within bf16
-    rounding; bf16 Llama models, plain rows; on an H100 basal-2.0-mini started in 47 s instead of 228 s, with the same
-    top answer as a whole-model cold start on 98.69% of 840 readouts, none changed at a margin of 0.05 or more),
+    rounding; bf16 Llama models, plain rows; it stays opt-in after 3.0's re-check: cold caches, basal-2.0-mini,
+    4.5B and max on an H100 and an RTX PRO 6000 Blackwell, the same top answer as the whole-model compile on
+    98.5-99.4% of the 70,200 readouts the layer scope runs and 50 changed at a margin of 0.05 or more, against a bar
+    of 99% and none; graph warm-up of basal-2.0-mini 164 -> 37 s on the RTX PRO 6000 and 269 -> 90 s on the H100,
+    whose compact rows compile the whole model either way; on basal-2.0-max the layer scope still changes those
+    compact rows' readouts on an H100: none of 2,000 single prompts byte-identical, the same top answer on 99.15%,
+    probabilities up to 0.087 apart, where basal-2.0-mini's and 4.5B's are identical),
     `--lean on|pass2` (one compiled layer function: faster start-up, slower
     under load), `--tree flex` (a FlexAttention mask for the branches of a request), `--readout-layer on`,
     `--state-cache-gb N` (a state cache across requests; 2.3.1: also for states that begin with a cached one, e.g.
     agent traces, which then compute only their new tokens; shared by all clients, so a client can tell from the
     response time whether a state it guesses is cached: keep it off where clients must not learn about each other's
     states; 2.5: `--state-cache-bits 8` keeps ~1.7x as many
-    states per GB, answers close to the uncached ones; `--state-cache-lock on` removes a rare HTTP 500 under
-    concurrent requests at ~8% of the throughput at 8 clients, see WHATS_NEW 2.5's known limits), `--prefix-cache`,
-    `--long-lane`. Measurements:
+    states per GB, answers close to the uncached ones; 3.0: the rare HTTP 500 under concurrent requests of WHATS_NEW
+    2.5's known limits is fixed, so `--state-cache-lock on`, which removed it at ~8% lower throughput at 8 clients,
+    is no longer needed; 3.0: `--state-cache-dir DIR` also keeps every cached state as a file in DIR, up to
+    `--state-cache-disk-gb` (20), read back on a miss, after a restart too, with the answers the memory cache gives:
+    see [the disk tier](#the-state-caches-disk-tier-30); `fast-exit` keeps no state cache, and a start-up warning
+    says the flag is not used), `--prefix-cache`, `--long-lane`. Measurements:
     [HARDWARE.md](HARDWARE.md#kernels-of-the-cuda-graph-engine-one-h100).
 - **vLLM options (2.3):** `--vllm-preset default | deterministic` (deterministic: batch-invariant kernels, no prefix
   cache, no chunked prefill; repeatable answers at a throughput cost) loads `CALIBRATION.vllm.<preset>.json` when the
@@ -234,11 +305,84 @@ benchmarking a GPU.
   position only during prefill). Measurements: [OMNI.md](OMNI.md#vllm---mode-vllm).
 - `--max-len N` sets the context length of the `vllm` and `sglang` modes (default 4096): `--max-len 32768` for long
   documents. The `fast` mode is not affected.
+- `--chat-classify on` (3.0; off by default) also serves `POST /v1/chat/completions` for an LLM gateway's
+  classification prompt ("pick 1..n, or 0 if none fits"): one `choice` decision over the numbered list, answered as
+  a chat completion whose message is the chosen number ([API.md](API.md#a-gateways-classification-prompt-post-v1chatcompletions-30)).
 - `--log-decisions file.jsonl` appends one line per request with the served probabilities (a propensity log, for later
   use of production feedback): `ts`, `model`, `request_sha256`, `reviewed` (null, for your feedback) and per question
   its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written
   as null. `request_sha256` is the sha256 of the request's state and questions and, from 2.8, of its media (each
   item's sha256) and `lang` when the request has them; a request without either keeps the key of earlier releases.
+  A task question is logged as the decisions it is answered from (`<name>::<part>`; with `--think auto`, as the task
+  answer served). From 3.0 a request with an `extract` text field is one line too: its second round of decisions
+  (which span of the chosen line is the value, `<name>::s::<field>`) goes on the request's line, after the line
+  decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
+  ([NAVIGATE.md](NAVIGATE.md)); from 3.0 each such line names the client's question and its step, `"rank":
+  {"question", "step": "screen" | "choice", "chunk", "chunks"}` (a screening chunk's number and their count), and
+  takes the client request's `--review-sample` draw, which also marks the rank answer. A request with `"errors": "per_question"` is logged with the questions it answered;
+  one whose every question failed served no decision and writes no line. A response from `--response-cache-mb`
+  writes its request's lines again, each with the hit's own `request_id` and `"cache": "hit"`.
+
+  From 3.0 every line also says, after those fields, which request and which configuration its decisions belong to,
+  so reviewed decisions can later become calibration input:
+  - `request_id` (the request's `X-Request-Id`, or the one basal-serve generated and returned in that header), and
+    `id` and `group` (the request body's own fields, null when it has none). The lines of a `rank` request share its
+    `request_id`;
+  - `serving`: `model`, `revision`, `adapter`, `mode`, `layout`, `orders` and `calibration_sha256` (the sha256 of
+    the calibration file in use, null without one). A dual model's lines also have `dual_reading` (`--dual-reading`)
+    and `prefix_calibration_sha256`, the sha256 of its prefix reading's file (`CALIBRATION[.<engine>].<layout>.json`,
+    whose temperatures and thresholds its requests of several questions take; null when the main file serves both);
+  - per question `review_p`: the probability that basal-serve sent the decision to a person. It is 1 when it
+    deferred, the `--review-sample` rate when it was automated, and 0 without that option. Deferred are: `abstain`;
+    an `act` whose action is its defer action, deferred by `max_error` or the cheapest without it; and a task answer
+    whose `automated` is false at one `max_error` target and true at none (for `verify` and `extract`, any claim or
+    field so). A task answer without a task certificate (`automated` null at every target) is not deferred:
+    basal-serve sends it to no one and its client decides, so it gets the rate, and a drawn one gets `"review":
+    true`. A task's decisions (`<name>::<part>`) take their task answer's, and the same rule decides which answers of
+    a drawn request get `"review": true`.
+
+  The file is created with mode 0600, and an existing one is made 0600.
+- `--log-requests` (3.0; off by default; needs `--log-decisions`) also stores every request body in the log, as
+  `request`, so a logged request can be sent to `basal-calibrate` again with its labels. **Privacy:** the log then holds
+  every state in plain text, which in most uses (tickets, case files, documents) is personal data. Keep the file
+  private, and delete it on your own retention schedule; basal-serve never removes it. Images and audio (`media`,
+  `images`) are stored as `{"type", "sha256", "bytes"}` of each file, not their base64, so a line does not hold
+  every image and recording (up to `--max-body-mb`); `basal-feedback` leaves such a request out, since it cannot be
+  read again.
+- `--review-sample P` (3.0; off by default) draws a uniform sample of requests at rate P (0 < P ≤ 1) for a person to
+  check. A request is drawn when a keyed hash (HMAC-SHA256) of its id (the body's `id`, else its request id) and of
+  its content (the sha256 of its state, questions, media and language, as `request_sha256` reads them, of the request
+  as sent) is below P. A retry of the same request is drawn as its first try was; the same id with other content is
+  another draw, so an id a client saw left out does not keep its other requests out. Its automated answers get
+  `"review": true`; its deferred ones go to a person anyway. Its log line has
+  `"review_sample": {"p": P, "in": true | false}`. A uniform sample, automated and deferred decisions alike, is what a
+  calibration can use. Labels of deferred decisions alone describe only the uncertain tail, and say nothing about the
+  errors among the decisions basal accepts ([CALIBRATION.md](CALIBRATION.md)). The hash's key is random at every start
+  unless `--review-secret FILE` (at least 16 bytes) gives it: servers behind a router that must draw the same sample
+  share one. A client that does not know the key cannot choose a request that stays out. **What the sample still
+  trusts the client with:** the mark is in the response, so a client that sends a request again under another id
+  until its answer comes back unmarked can keep the answer it acts on out of review. The sample stays uniform over the
+  requests basal-serve answered (with `--log-decisions` every try is in the log, with its `review_sample`), not over
+  the answers a client used; where that matters, compare the log's requests per `id` or `group` with the decisions the
+  client recorded. `--review-sample` is refused with `--response-cache-mb`, whose replayed bytes would carry an
+  earlier request's marks.
+- `--response-cache-mb MB` (3.0; off by default) keeps the responses of decision requests (`/v1/systemone`,
+  `/v1/basal`, `/v1/decisions`) in memory, at most MB MiB, the least recently used dropped first, each at most
+  `--response-cache-ttl S` seconds (default 600). A request whose path and body bytes were answered before (HTTP 200)
+  gets **the same response bytes again**, without the engine, `usage` included (its `latency_ms` is that of the
+  request that computed it); the header `x-basal-cache` says `hit` or `miss`. The key is the sha256 of the path, the
+  body as sent and the server's identity (served model, revision and files, adapter, calibration, every option), so
+  every field of the request counts and the same request written with other spacing is another key. A
+  `multipart/form-data` request is keyed by its parts as the server reads them (the `request` part as sent, and each
+  media part's kind and bytes), not by its boundary or file names, which a client picks (the boundary at random for
+  each request), so the same upload sent again is a hit. Errors are not kept. A hit writes the request's `--log-decisions` lines again, with the time of the hit. `/metrics` counts hits,
+  misses, entries, bytes and evictions (`basal_response_cache_...`). Answers under load can move by ~1e-3 with the
+  batch they were in (bf16); a cached response repeats the one computed first. **Who shares it:** with `--api-keys`
+  the key the client presented is part of the entry's key, so clients of different keys never share an entry.
+  Without `--api-keys` the cache is shared by every client, and a client can tell (from `x-basal-cache` and the
+  time) whether the same request was answered before: keep it off where clients must not learn about each other's
+  requests. A hit takes a place under `--max-requests` only while its body is read and looked up, but at the cap it
+  is refused like any request: the place is taken before the body is read, so before it can be known to be a hit.
 - `--rank-max-candidates N` (default 10,000): the most candidates of `rank` questions in one request (HTTP 422 above);
   every 50 of them are one engine request through the queue all clients share. [NAVIGATE.md](NAVIGATE.md)
 - **Status codes and load (2.3.1)**: an invalid request answers HTTP 422, the GPU out of memory 503 (retry later or
@@ -288,6 +432,80 @@ benchmarking a GPU.
   ([CALIBRATION.md](CALIBRATION.md#which-model-a-file-belongs-to)). The evidence head (`"evidence": true`) was trained
   on the base model's states too: under `--adapter` an evidence request answers HTTP 422.
 
+### The state cache's disk tier (3.0)
+
+`--state-cache-dir DIR` (with `--state-cache-gb`, the CUDA graph engine; models read one way, not Qwen3.5 yet) keeps
+every state the cache stores as a file under DIR as well, and reads it back when the state is not in memory: an exact
+state, or the longest stored prefix of a growing one (an agent trace or a chat history then computes only its new
+tokens). It survives a restart. A state read from disk gives the answers a computed one gives (it is the same keys and
+values, stored as computed; with `--state-cache-bits 8` it is quantised in memory as a computed one is). Files are
+written in the background, from host copies, never on the request path; `--state-cache-disk-gb N` (default 20) bounds
+the files, least recently used out first.
+
+- **When it pays off.** Reading a state back costs about as much as computing it for states of a few thousand tokens
+  on an H100, so do not expect a speed-up there. With basal-omni-1.0-mini (`--mode fast --state-cache-gb 40`), a
+  navigate request's list of 50 passages (a few thousand tokens) is a file of about 100 MB. 8 searches over a
+  3,100-passage tree, run again after a restart, took 48.3 s reading their states from disk against 45.4 s computing
+  them, and 25.8 s from memory ([NAVIGATE.md](NAVIGATE.md#reusing-states-across-queries-30)). It pays off where
+  computing a state costs more than reading it: long states (20k tokens and more, whose prefill grows faster than
+  their file; an estimate, not measured), slower GPUs, and servers whose GPU is the bottleneck (a read takes the
+  disk, the CPU's digest check and a copy to the GPU, no GPU compute; not measured).
+- **Bursts drop writes.** States stored faster than the disk takes them are dropped beyond the queue (16 states, 2
+  GiB; `basal_state_cache_disk_write_drops_total`) and are not on disk after a restart; they are computed again. In
+  two such navigate runs, whose levels send 24 to 42 requests at once, 43% and 57% of the writes were dropped.
+- **Off by default:** only `--state-cache-dir` turns it on.
+- **Linux and macOS only:** it needs POSIX file owners, modes and locks; on Windows `basal-serve` refuses
+  `--state-cache-dir` at start-up, before the model loads (run without it there).
+- **One server per DIR** (and model and settings, a lock): a second one started on the same DIR waits up to 60 s for
+  it (a rolling restart, the old server writing what it queued), then serves without the disk tier and prints one
+  line (`DIR is in use by another server`); give each server, each `basal-router` replica among them, its own DIR.
+- **Privacy.** DIR holds data derived from the prompts, among it every cached state's token ids, which give the
+  prompt text back. Keep it on a local disk only the server's user can read, and encrypted where the prompts are
+  sensitive. Like the memory cache it is shared by every client of the server (a client can tell from the response
+  time whether a state it guesses is cached, see `--state-cache-gb` above), and by later servers of the same
+  signature.
+- **Trust.** DIR is trusted like the model's files: anyone who can write it as the server's user can put a state
+  there that the server will use. What the server checks: DIR and the directories below it are made 0700 and the
+  files 0600; at start-up DIR must be a directory of this user that others cannot enter, not a symlink (`chmod 700
+  DIR`); later file operations go through the directories opened then. A directory above DIR that all users can write
+  without the sticky bit refuses start-up, naming itself and the fix (`chmod o-w PATH`, the sticky bit `chmod +t
+  PATH`, or a DIR under a directory only you can write); one its group can write (a user-private group, a Kubernetes
+  `fsGroup` or OpenShift volume, a team directory at 775), or of another owner than root and you, is named in a
+  warning, since its group or owner could replace DIR before a start-up. Directories above DIR that do not exist yet
+  are made 0700. basal-serve checks DIR and the directories above it with its other options, before it reads the
+  model, and stops with one line naming what to fix. A file is read only when it is a regular file of this user, 0600
+  or stricter, not a symlink. On network filesystems (NFS, SMB) owners and modes may not mean what they mean locally:
+  these checks do not cover them.
+- **What is not read.** Each file names the signature of the server that wrote it: the model's files (config.json,
+  basal.json; for every weight file the blob a Hugging Face snapshot links to, its content hash, or else its size,
+  modification time and inode; and its sampled bytes), the adapter's identity, the dtype, quantisation and kernel
+  options, `--state-cache-bits` (a state continued from an 8- or 4-bit prefix keeps that prefix's rounding), and the
+  basal, torch, CUDA and GPU versions. A server reads only files of its own signature whose key is
+  the hash of the token ids they hold, whose data matches its digests and whose keys and values have the shapes and
+  dtype it computes for that many tokens. A file failing one of these is removed; one removed or chmodded behind the
+  server's back is forgotten and written again at its next store; a read failing otherwise (an I/O error, out of
+  memory) leaves it; all are counted (`basal_state_cache_disk_errors_total`). Weights changed in place without a new
+  modification time (or copied back over with an old one) are not noticed: clear DIR after changing a model's files.
+  A model copied again from a snapshot keeps its signature, so its states; a local model directory copied again gets
+  a new one. A Hugging Face snapshot's files are trusted to be immutable (known by their blob, the content hash): a
+  file of a snapshot edited in place is not noticed.
+- **The budget covers all of DIR.** At start-up a server counts the files of other signatures (another model's
+  files, version or setting: directories of 16 hex digits with a `.basal-state-cache.lock` file; nothing else under
+  DIR is looked at) and prints one line with their total. While DIR is over `--state-cache-disk-gb`, it removes those
+  of directories no running server holds that were not used for 7 days (reading a file counts as a use), oldest
+  first; a model stopped for a while keeps its recent states. Directories and lock files are never removed.
+- **Clearing it.** Stop the server and delete DIR (or the one subdirectory of a signature); a server started with an
+  empty DIR computes every state again.
+- **A full disk.** A write that fails (no space left, DIR removed), or would leave less than 1 GiB free on DIR's
+  filesystem, is skipped: the state stays in memory as without the tier, the request is answered as usual, and the
+  server prints one line for the first failure of each kind (a filesystem that cannot sync a directory: one warning,
+  its files kept).
+- **Memory.** The states waiting to be written are copied into a pinned host buffer of 2 GiB allocated at start-up
+  (with `--state-cache-dir` only), at most 16 of them; beyond that a write is dropped and the file it would have
+  replaced kept (`basal_state_cache_disk_write_drops_total`). A state larger than 2 GiB (about 16k tokens of an 8B
+  Llama in bf16) is written only when nothing else is queued. Reading a state checks a blake2b digest of each tensor
+  on 4 threads while the next one is read.
+
 ## Several GPUs, metrics and health (2.5)
 
 - **`basal-router`** puts several basal-serve replicas, one per GPU, behind one endpoint:
@@ -302,6 +520,19 @@ benchmarking a GPU.
     few states.
   - **Bounded load:** a replica holding more than 1.25 times the mean in-flight requests passes new ones on along
     the ring (`--load-factor`).
+  - **State holders and prefix affinity (3.0, off by default):** `--state-holders on` sends a state's later
+    requests to the least loaded replica that already answered it, so a state passed on once along the ring is not a
+    state-cache miss each time. `--prefix-affinity on` sends a state that begins with one answered before (a growing
+    agent trace or chat, an edited document) to the replica that answered it, whose state cache holds that beginning:
+    the router reads the state in 256-character blocks, each hash chained to the ones before (at most the first MiB
+    of a state is hashed, at most 13 of its blocks are kept: blocks 1, 2, 4, ... and its last; 2^18 per pool, the
+    least recently used dropped first), and takes the longest beginning it knows when that beginning is at least as
+    long as the rest, so a shared letterhead does not pin unrelated documents. Both choose only within
+    `--load-factor` (a replica past it is passed over, and the ring decides), remember only states a replica answered
+    (200), and key a state given as a list or an object by its JSON text (without them such a state goes by load).
+    On stub replicas with 48 growing traces of 8 turns, the share of state text computed drops from 0.31 (2
+    replicas) and 0.51 (4) to 0.17, the share of a single replica. `/metrics` counts the requests routed
+    `by="held"` and `by="prefix"`, and the entries kept (`basal_router_state_holders`, `basal_router_affinity_blocks`).
   - **`POST /v1/decisions`** (OpenAI's Decisions API) goes to a replica routed by its `input`, and its response comes
     back as the replica gave it (the cascade, blend and fallback apply to `/v1/systemone` and `/v1/basal`).
   - **Requests without a state** go to the less loaded of two random replicas.
@@ -311,8 +542,13 @@ benchmarking a GPU.
     request may need minutes); connecting to a replica is bounded by 10 s either way.
   - **Body size:** `--max-body-mb` (256 MiB by default, as basal-serve's) answers 413 before the router reads a larger
     body whole.
-  - **API keys:** a client's key header goes on to the replicas, which check it with `--api-keys`
-    ([API access](#api-access)).
+  - **Requests in flight (3.0):** `--max-requests N` (1,024 per replica of `--replicas` / `--gpus` by default,
+    basal-serve's own cap for each) answers a decision request beyond N in flight at the router with 503 (`code`
+    `OVERLOADED`, `Retry-After: 1`; the Python client's `NotReady`, retried) before its body is read, as basal-serve
+    does. A request admitted keeps its place until its answer, whatever ends it (an error, a client that leaves).
+  - **API keys:** a client's key header goes on to the replicas, which check it with `--api-keys`. With `--api-keys`
+    of its own (3.0; the same key file) the router checks the key first, and `--max-requests-per-key N` caps the
+    requests one key has in flight, so one key cannot take every place ([API access](#api-access)).
   - **Replicas it starts** (`--gpus`) end with the router: each runs in its own process group, which the router
     ends when it stops (SIGTERM, SIGINT, SIGHUP, an error; SIGKILL after 30 s); on Linux a replica also gets
     SIGTERM when the router is killed. When every replica has exited, the router exits with status 1. They listen on
@@ -449,10 +685,38 @@ basal-serve --model qwen3-4b-basal --mode eager --calibration CALIBRATION.custom
   basal follows best), or 2 with `--format 2` (up to 255 options). basal-attach checks that every option code of the
   format is one token at the answer position of the model's chat template, and refuses the format otherwise.
 - A tokenizer without a chat template gets a plain one (`chat_template.jinja`), or yours with `--chat-template`.
+  basal-serve renders every prompt with the chat template, so it refuses a model without one at start-up (3.0), in
+  one line naming the model, before any weights are read: a base checkpoint such as Gemma 4's needs `basal-attach`
+  (or serve its instruction-tuned checkpoint).
 - The model starts uncalibrated: temperatures 1.0 and no certified thresholds, so `max_error` defers every automatic
   action and `act` answers say `"calibration": "unvalidated"`. `basal-calibrate` on a few hundred of your labelled
   requests fits its temperatures and certifies its thresholds ([CALIBRATION.md](CALIBRATION.md)).
 - Expect lower accuracy than a basal model of the same size: the model reads the options zero-shot.
+
+## A stalled engine call (3.0)
+
+An engine call that never returns (a hung GPU call, a deadlock) used to wedge the server without a word: `/health`
+answered "ok" while every request waited. `--stall-s auto` (the default) watches every engine call: the main lane's,
+the long lane's, and the media calls of requests with images or audio (`--media on`), each from when it starts:
+
+- **The limit:** 20 times the call's expected time (its prompt tokens at the speed the lane has measured; a media
+  call's prompts at its measured seconds per prompt), at least 300 s, so a first compile or a long state on a slow
+  GPU is not taken for a stall. Until the first main-lane call has ended, the CUDA graph engine is expected at
+  30,000 tokens/s and any other engine at 20 tokens/s (CPU `--mode eager` can be that slow), so a long first request
+  on a CPU is not failed at 300 s; a media call is expected at 2 s per prompt until one has ended.
+- **Past it, once per call:** one line and every thread's stack on stderr (what to send in a bug report), and the
+  GPU's free memory. The call's requests and those waiting in its lane get 503 `ENGINE_STALLED` with `Retry-After: 5`,
+  so clients retry on another server; new requests of that lane get the same while the call runs, and `/health`
+  answers 503 `{"status": "stalled"}`, so a router or load balancer sends this server nothing. If the call ends after
+  all, the server serves again (one line says so).
+- **`--stall-exit on`** (set in the container image): the server exits with status 70 after failing the requests,
+  since a stuck engine thread cannot be stopped from Python; its supervisor (a container restart policy, systemd,
+  Kubernetes) starts it again. Elsewhere it is off: a server without a supervisor stays up, refusing requests, until
+  the call ends.
+- **`--stall-s S`:** `/health` answers 503 while a main-lane call has run longer than S seconds, as before 3.0, and the
+  call is failed at the larger of S and the automatic limit. `--stall-s off`: no watch at all.
+- **Cost:** one check a second on the event loop; no answer changes. A call that is legitimately far slower than its
+  expected time is failed (raise S, or turn it off, for workloads like that).
 
 ## Prometheus metrics
 
@@ -477,22 +741,29 @@ basal-serve exports:
   above). They are families of their own, so a sum over `basal_requests_waiting` stays the total;
 - `basal_requests_total`, `basal_requests_failed_total` and `basal_request_seconds_total` (requests to
   `/v1/systemone` and `/v1/basal`), and `basal_request_errors_total{code=...}`, the failed ones by error code
-  (`INVALID_REQUEST`: the client's request; `OVERLOADED`, `TIMEOUT`: the load; `OUT_OF_MEMORY`, `INTERNAL_ERROR`: the
-  server);
+  (`INVALID_REQUEST`: the client's request; `OVERLOADED`, `TIMEOUT`: the load; `OUT_OF_MEMORY`, `ENGINE_STALLED`,
+  `INTERNAL_ERROR`: the server);
 - where that time goes: `basal_queue_wait_seconds_total` (requests waiting for their first engine call),
   `basal_engine_seconds_total` and `basal_engine_calls_total` (engine calls of the main lane), and as gauges
-  `basal_engine_call_running_seconds` (the oldest engine call running now; `--stall-s` makes `/health` answer 503
-  above it) and `basal_queue_oldest_seconds` (the oldest request waiting now);
+  `basal_engine_call_running_seconds` (the oldest engine call running now; `--stall-s S` makes `/health` answer 503
+  above it), `basal_engine_stalls_total` (engine calls found stalled, below) and `basal_queue_oldest_seconds` (the
+  oldest request waiting now);
 - with `--state-cache-gb` or `--prefix-cache on`: `basal_state_cache_bytes`, `_budget_bytes`, `_entries`,
   `_hits_total`, `_misses_total`, `_prefix_hits_total` and `_evictions_total` (all `basal_state_cache_...`). They
-  count cache lookups, not client requests.
+  count cache lookups, not client requests. With `--state-cache-dir` also `basal_state_cache_disk_bytes`,
+  `_disk_entries`, `_disk_loads_total`, `_disk_writes_total`, `_disk_write_drops_total`, `_disk_errors_total` (files
+  refused or unreadable) and `_disk_evictions_total`;
+- with `--response-cache-mb`: `basal_response_cache_hits_total`, `_misses_total`, `_entries`, `_bytes` and
+  `_evictions_total{reason="size" | "ttl"}` (client requests answered from the response cache, and the cache itself).
 
 The values are read when Prometheus scrapes: nothing is added to the request path, and nothing waits for the GPU. The
 state cache is read without waiting for its lock; while the engine holds it, the last values are reported again, and
 `basal_state_cache_snapshot_timestamp_seconds` gives their Unix time (0 before the first read; the cache values are
 left out until then). Counters start at 0 when the server starts. The endpoint is open to whoever can reach the HTTP API
 (with `--api-keys`, it needs a key like every route but `GET /health`). basal-router's own metrics are per replica:
-readiness, requests in flight, requests routed by state and by load, failures; with `--escalate`, answers by the first
+readiness, requests in flight, requests routed by state and by load, failures; the decision requests the router holds
+(`basal_router_requests_in_flight`) and those it refused with 503 `OVERLOADED`, by limit
+(`basal_router_overloaded_total{limit="max_requests" | "per_key"}`); with `--escalate`, answers by the first
 replica and escalated (with several levels also per level); with `--blend`, blended answers by the number of models;
 with `--fallback`, LLM calls by result; with `--route`, requests by script.
 
@@ -583,8 +854,9 @@ page or without it: 98 of the 153 responses (median) were byte-identical to a `-
 two `--ui off` starts, with at most 2 top-1 changes per pass in both.
 
 Like the router's `/metrics`, its page and its own numbers are open to whoever reaches its port (it listens on
-127.0.0.1 unless `--host` says otherwise). With replicas started with `--api-keys`, the page asks for a key for their
-parts: it stays in that browser tab and goes to the router, which passes it on to the replicas.
+127.0.0.1 unless `--host` says otherwise), unless the router runs with `--api-keys`: then the page asks for a key
+before it shows anything. With replicas started with `--api-keys`, the page asks for a key for their parts: it stays
+in that browser tab and goes to the router, which passes it on to the replicas.
 
 ## API access
 
@@ -627,9 +899,24 @@ unless `--allowed-hosts` is given. basal-router, bound to 127.0.0.1 by default, 
 
 basal-router passes a client's `Authorization` / `X-API-Key` header on, as it came, to every replica the request
 reaches (`--replicas`, `--escalate`, `--blend`, `--route`; never to the `--fallback` LLM, which gets
-`BASAL_FALLBACK_API_KEY` if set). Give every replica the same `--api-keys` file (with `--gpus`, after `--`). The router
-checks no key itself: its `GET /health` and `/metrics` stay open (replica URLs and counters, no answers), and the key
-goes to the replicas over plain HTTP unless their URLs are HTTPS, so keep them on loopback or a private network.
+`BASAL_FALLBACK_API_KEY` if set). Give every replica the same `--api-keys` file (with `--gpus`, after `--`). Without
+`--api-keys` of its own the router checks no key: its `GET /health` and `/metrics` stay open (replica URLs and
+counters, no answers), and the key goes to the replicas over plain HTTP unless their URLs are HTTPS, so keep them on
+loopback or a private network.
+
+`basal-router --api-keys PATH` (3.0) checks the key at the router too, with the same file and rules as basal-serve: a
+missing or unknown key answers 401 before the router reads the request or calls a replica, every route but `GET
+/health` needs a key (`/metrics`, `/v1/models`, the `--ui on` page's state), `GET /v1/keys` needs an admin key, and
+the file is re-read when it changes. The key still goes on to the replicas as it came. With it,
+`--max-requests-per-key N` caps the decision requests one key has in flight at the router (no cap of its own by
+default): a key's request beyond N answers 503 (`OVERLOADED`, `Retry-After: 1`) while the other keys' requests are
+still admitted, up to `--max-requests`. The router counts only the keys it checks (a key it only passed on could be any
+text), so `--max-requests-per-key` needs `--api-keys`.
+
+```bash
+basal-router --gpus 0,1 --api-keys ./api-keys.json --max-requests-per-key 256 -- --model Remek/basal-2.0-mini \
+  --api-keys ./api-keys.json
+```
 The router also passes the request's `X-Request-Id` (the client's, or a `req_<hex>` it makes) to every replica the
 request reaches and answers with it as `x-request-id`, so one request has one id in the client's and the replicas'
 logs.
@@ -662,7 +949,8 @@ A full request is sent with all its fields (`media`, `facts`, `lang`, `think`, .
 `group`, `family` and fields whose name starts with `_`.
 Each output line contains `id`, the full `answers` (probabilities, confidence) and the server `latency_ms`; simple items
 also get `prediction` (index of the chosen option), `option`, `confidence` and, when `gold` is given, `correct`. A line
-that is not valid (not JSON, a simple item without options) or whose request fails gets `error`, and the run goes on.
+that is not valid (not JSON, a simple item without options) or whose request fails gets `error`, and the run goes on;
+so does an answer with a NaN or an infinity (another server's), which JSON cannot hold: every output line is JSON.
 Answers are written as they arrive, in input order, to `<output>.part`, which becomes `<output>` at the end (an
 interrupted run keeps its answers so far there). An existing `--output` file is replaced when the run ends (an
 interrupted run leaves it as it was); `--output` cannot be the `--input` file. At the end `basal-run` prints a summary
@@ -700,11 +988,11 @@ for f in choice noul score complex; do basal-run --input $EX/$f.jsonl --output a
 
 ## Agent frameworks and ready question sets (2.5)
 
-`basal.adapters` wraps a running basal server's HTTP API (`/v1/systemone`) as a tool for LangChain, LlamaIndex or
+`basal_sdk.adapters` (basal-sdk; `basal.adapters` with basal-engine) wraps a running basal server's HTTP API (`/v1/systemone`) as a tool for LangChain, LlamaIndex or
 CrewAI. Each function returns the framework's own tool object, named `basal_decide`:
 
 ```python
-from basal.adapters import langchain_tool, llamaindex_tool, crewai_tool
+from basal_sdk.adapters import langchain_tool, llamaindex_tool, crewai_tool
 
 tool = langchain_tool("http://127.0.0.1:8000")                    # the agent passes state and questions
 triage = crewai_tool("http://127.0.0.1:8000", preset="triage")    # the agent passes the state only
@@ -716,12 +1004,12 @@ review = llamaindex_tool("http://127.0.0.1:8000", preset="compliance", lang="en"
 - Without a preset the tool takes `state` and `questions`: the HTTP API's questions object ([API.md](API.md)); JSON
   text is accepted too. With `preset=` the questions are fixed and the agent passes only the state; `lang="pl"` or
   `"en"` picks the wording (default: the `lang` of the `client=` given, else the language of the state).
-- The frameworks are not dependencies of basal: install the one you use (`uv pip install langchain-core`,
+- The frameworks are not dependencies of basal-sdk: install the one you use (`uv pip install langchain-core`,
   `llama-index-core` or `crewai`). An adapter whose framework is missing says which package to install.
 - MCP hosts need no adapter: `basal-serve --mcp on` serves the same decisions at `/mcp`, and `basal-mcp` is a stdio
   bridge for hosts that start local processes ([MCP.md](MCP.md)).
 
-**Presets** are ready question sets in Polish and English (`basal/presets.py`):
+**Presets** are ready question sets in Polish and English (`basal_sdk.presets`):
 
 | preset | questions |
 |---|---|
@@ -734,11 +1022,20 @@ basal-run --list-presets
 basal-run --preset triage --input tickets.jsonl --output out.jsonl     # input lines: {"state": "..."}; --lang pl|en
 ```
 
-In Python: `Basal(url).preset(state, "triage")` (`from basal.client import Basal`). The wording is in the `lang`
+In Python: `Basal(url).preset(state, "triage")` (`from basal_sdk import Basal`). The wording is in the `lang`
 given, else in the client's (`Basal(url, lang="pl")`), else in the language of the state: Polish when it has more
 signs of Polish (diacritics, common words such as `nie`, `jest`, `czy`, also typed without diacritics) than common
 English words. A preset holds plain HTTP-API questions, so it is a starting point: copy one and edit it for your own
 rules.
+
+**Thresholds (3.0).** No preset comes with certified thresholds, for any model. The thresholds the presets use (the
+guard policies' `act_at`, `review_at` and severity levels, and `route`'s `min_confidence`) are hand-picked defaults,
+not certified for a model; `triage`, `moderation` and `compliance` return the answers and leave the threshold to you.
+For a certified decision, pass `max_error` (`preset(state, name, max_error=0.05)`, and the same in `guard` and
+`route`): the server then marks an answer `abstain` below the threshold that the model's calibration certifies for
+that question type (`certified` in `GET /v1/models`, [CALIBRATION.md](CALIBRATION.md)). That calibration was fitted on
+the model's own calibration data, not on these questions, so check the result on your own labelled data (for example
+with `basal-calibrate`) before you rely on it.
 
 ### Guardrails and routing (2.5)
 
@@ -772,7 +1069,7 @@ else `guard_input`); a battery of your own, or an intentional part of one, is na
 **Where the thresholds come from.** Two modes:
 
 - *Hand-picked* (default): a hazard acts at probability `act_at` (0.5 `strict`, 0.85 `permissive`) and goes to review from
-  `review_at` (0.15 and 0.5). These are starting values; they are not certified.
+  `review_at` (0.15 and 0.5). These are starting values picked by hand; they are not certified for any model (3.0).
 - *Certified*: `b.guard(state, max_error=0.05)` (and `b.route(state, max_error=0.05)`) asks every question with
   `max_error`, so the server marks an answer `abstain` when its confidence is below the threshold the model's
   calibration certifies for that error target and question type ([CALIBRATION.md](CALIBRATION.md)). An abstaining answer
@@ -782,7 +1079,8 @@ else `guard_input`); a battery of your own, or an intentional part of one, is na
   covers each question's own confidence on data like the calibration's, not the whole battery or your traffic.
 
 `route_intent` without `max_error` sends the request to `human` when the intent's confidence is below
-`min_confidence` (default 0.6). The default intents are examples: copy the preset and put your own routes in `intent`.
+`min_confidence` (default 0.6, picked by hand, not certified). The default intents are examples: copy the preset and put
+your own routes in `intent`.
 
 TypeScript: `await basal.guard(text, {kind: "input", policy: "strict", maxError: 0.05})` and `await basal.route(text)`
 (`clients/typescript`; the pure functions `guard(answers, policy, maxError)` and `route(answers)` are exported too).
@@ -867,3 +1165,5 @@ its cost.
 describe *your* workload, write a JSONL file with a few hundred items in the same simple format (`{"state": ...,
 "question": ..., "options": [...], "gold": <index>}`, `gold` optional) with realistic state lengths, and pass it with
 `--questions my_items.jsonl`.
+
+For uncalibrated native graph serving with a state cache, `--state-cache-match whole --no-calibration` reuses identical tokenized roots. It computes an edited root from its beginning and isolates its disk entries. Use this when partial-prefix reuse could make a probability depend on earlier traffic. Pin the captured graph record separately.

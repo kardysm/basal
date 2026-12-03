@@ -34,10 +34,10 @@ from pathlib import Path
 import httpx
 import torch
 
-from . import rank, server, tasks
+from . import decision_log, rank, server, tasks
 from .cli import positive
 from .engine import resolve
-from .jsonl import read_lines
+from .jsonl import read_lines, write
 from .prompt import PREFILL, RequestError, render
 from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
                      temperature)
@@ -168,6 +168,17 @@ def answer(q, pl, cal):
     return plain_limits(ans, q, probs, conf, cal) if "coverage" in q or "max_error" in q else ans
 
 
+def think_signature(a, md, weights, adapter):
+    """--think auto's part of the inference signature (decision_rules.SIGNATURE_FIELDS "think"): the mode, the most
+    reasoning tokens, readout 2's calibration file (the sha256 of its bytes; null without one), the think weights and
+    adapter (by their content, server.path_digest) and the reasoning server's context."""
+    path = a.think_calibration
+    cal = None if path == "off" else Path(path) if path else Path(md) / "CALIBRATION.think.json"
+    return {"mode": a.think, "tokens": a.think_tokens,
+            "calibration_sha256": decision_log.calibration_sha256(cal) if cal is not None and cal.exists() else None,
+            "model": server.path_digest(weights), "adapter": server.path_digest(adapter), "max_len": a.think_max_len}
+
+
 class ThinkServer(Server):
     def __init__(self, a):
         self.think = a.think
@@ -182,6 +193,8 @@ class ThinkServer(Server):
         self.sidecar = Sidecar(weights, adapter, a.think_python, a.think_memory, a.think_max_len,
                                deterministic=a.deterministic, url=a.think_url, log=a.think_log)
         self.sidecar.wait_ready()
+        # (GET /v1/models: before Server.__init__, whose --decision-rules check reads the whole signature)
+        self.think_signature = think_signature(a, md, weights, adapter)
         super().__init__(a)
         self.think_cal, self.think_cal_name = think_calibration(md, a.think_calibration)
         if self.think_cal:
@@ -221,9 +234,17 @@ class ThinkServer(Server):
     def admit(self, body):  # (second_readout: the think pass, before ask_if reads the answers)
         if isinstance(body, dict) and body.get("think", self.think) not in ("off", "auto", "force"):
             raise RequestError('think must be "off", "auto" or "force"')
+        if self.think != "off" and isinstance(body, dict) and body.get("think", self.think) != "off" \
+                and isinstance(body.get("questions"), dict):
+            # (readout 2 replaces a thought answer's probabilities: the rule would decide on others than it was fitted
+            # on)
+            name = next(iter(server.selectors(body["questions"])), None)
+            if name is not None:
+                raise server.DecisionRuleRefused("unsupported_think", f"question {name!r}: decision rules are not "
+                                                 "applied in think mode: send the request with \"think\": \"off\"")
         return super().admit(body)
 
-    async def second_readout(self, body, out, qs):
+    async def second_readout(self, body, out, qs, log=True):
         if self.think == "off":
             return out
         mode = body.get("think", self.think)
@@ -263,7 +284,7 @@ class ThinkServer(Server):
             th = a.get("think") or {}
             a.setdefault("meta", {})["think"] = {"used": "tokens" in th, "tokens": th.get("tokens", 0)}
         out["usage"]["latency_ms"] = round(out["usage"]["latency_ms"] + (time.perf_counter() - t0) * 1000, 2)
-        if self.think_log:
+        if self.think_log and log:  # (not a task's second round: its request has the line)
             self.log = self.think_log
             self.log_decision(body, out)
             self.log = None
@@ -352,7 +373,7 @@ def rows_main(argv):
             row["think"] = {k: v for k, v in th.items() if k != "no_think"}
         rows.append(row)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.out).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    write(a.out, rows)  # whole or not at all
     s = dict(summary(rows), failed=failed, wall_s=round(time.time() - t0, 1), think_mode=a.think, data=a.data)
     print(json.dumps(s))
     return s

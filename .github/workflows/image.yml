@@ -1,0 +1,60 @@
+name: Container image
+
+# Builds the basal-serve image of the Dockerfile and publishes nothing: no registry login, no push. It runs on a pull
+# request that changes the image, and by hand; a release tag's image is built, checked and pushed by release.yml. The
+# runner has no GPU, so the image is checked by importing its GPU packages and by parsing its own arguments with the
+# basal-serve it installs; serving a model is checked on a GPU machine (docs/INSTALL.md, "NVIDIA GPU in a container").
+on:
+  pull_request:
+    paths: ["Dockerfile", ".dockerignore", ".github/workflows/image.yml", ".github/scripts/build-release-image.sh"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      # the image is ~10 GB, its build needs about twice that; the runner's Android, .NET, Haskell and CodeQL tools
+      # (none used here) take ~25 GB of its disk
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - run: df -h /
+      - name: Build the image from the candidate checkout
+        run: sh .github/scripts/build-release-image.sh -t basal-serve:ci
+      - name: Verify the installed engine and SDK versions
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          docker run --rm --entrypoint python basal-serve:ci -c \
+            'import sys; from importlib.metadata import version; assert version("basal-engine") == version("basal-sdk") == sys.argv[1]' "$version"
+      - run: docker image ls basal-serve:ci
+      # FlashAttention 3 links the driver's libcuda, which a container gets from the host's GPU driver: without a GPU,
+      # the CUDA compatibility library of the base image stands in for the import
+      - run: >-
+          docker run --rm --entrypoint python -e LD_LIBRARY_PATH=/usr/local/cuda/compat basal-serve:ci -c
+          "import basal, fla, flash_attn_interface, torch, torchao, torchvision;
+          print('basal', basal.__version__, 'torch', torch.__version__, 'CUDA', torch.version.cuda,
+          'torchvision', torchvision.__version__, 'torchao', torchao.__version__, 'fla', fla.__version__)"
+      # basal-serve as installed in the image takes the image's own ENTRYPOINT and CMD (--help alone would not tell:
+      # argparse prints the help before it rejects an unknown flag). Until the release commit moves the ARG, the image
+      # installs the last release, which lacks this tree's newer ENTRYPOINT flags: the step then says so, unfailed
+      - name: the image's basal-serve takes the image's arguments
+        run: |
+          args=$(docker inspect -f '{{json .Config.Entrypoint}}|{{json .Config.Cmd}}' basal-serve:ci)
+          docker run --rm --entrypoint python -e LD_LIBRARY_PATH=/usr/local/cuda/compat basal-serve:ci -c '
+          import json, sys
+          from basal.server import parser
+          entry, cmd = (json.loads(x) for x in sys.argv[1].split("|"))
+          parser().parse_args(entry[1:] + cmd)
+          print("basal-serve takes", entry[1:] + cmd)' "$args" ||
+            echo "::warning::the image's basal-serve refuses its arguments (the ARG installs an older release?)"
+      - run: docker run --rm basal-serve:ci --help
+      - run: docker inspect --format '{{.Config.User}} {{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Healthcheck}}' basal-serve:ci

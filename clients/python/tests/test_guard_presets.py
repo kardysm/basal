@@ -1,4 +1,4 @@
-"""guard_input / guard_output / route_intent presets and their decision steps (basal/presets.py), no model."""
+"""guard_input / guard_output / route_intent presets and their decision steps (basal_sdk.presets), no model."""
 import asyncio
 import json
 from pathlib import Path
@@ -6,8 +6,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from basal import presets
-from basal.client import AsyncBasal, Basal
+from basal_sdk import presets
+from basal_sdk.client import AsyncBasal, Basal
 
 
 def noul(p, abstain=None):
@@ -119,7 +119,7 @@ def test_async_client_presets_send_and_return_what_basal_does():
     assert got == want and seen[0] == seen[1]
 
 
-FIXTURE = Path(__file__).resolve().parents[1] / "clients" / "typescript" / "test" / "presets_fixture.json"
+FIXTURE = Path(__file__).resolve().parents[2] / "typescript" / "test" / "presets_fixture.json"
 
 
 def test_guard_and_route_decide_the_shared_cases_of_the_typescript_client():
@@ -157,3 +157,22 @@ def test_a_malformed_probability_is_a_review(bad):
     intent = {"choice": "billing", "confidence": bad}
     comp = {"probabilities": {"0": 0.2, "1": 0.8}}
     assert presets.route({"intent": intent, "complexity": comp})["route"] == "human"
+
+
+def test_preset_sends_effective_language_to_server():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from types import SimpleNamespace
+    from basal_sdk.client import Basal, AsyncBasal
+
+    for state, explicit, default, expected in [
+        ("nie dziala logowanie", None, None, "pl"), ("the account", None, None, "en"),
+        ("the account", "pl", "en", "pl"), ("the account", None, "pl", "pl"),
+    ]:
+        for cls, decide in ((Basal, Mock()), (AsyncBasal, AsyncMock())):
+            client = SimpleNamespace(defaults={"lang": default}, decide=decide)
+            call = cls.preset(client, state, "triage", explicit)
+            if cls is AsyncBasal:
+                asyncio.run(call)
+            assert decide.call_args.kwargs.get("lang") == expected
+            assert decide.call_args.args[1] == presets.questions("triage", expected)

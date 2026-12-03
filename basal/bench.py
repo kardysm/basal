@@ -29,7 +29,7 @@ from . import adapter as adapter_module
 from .cli import positive
 from .engine import (EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend, MLXBackend,
                      MPSBackend, OllamaBackend, SGLangBackend, VLLMBackend, resolve)
-from .jsonl import read_lines
+from .jsonl import records, write_json
 from .prompt import letter_ids, max_options, model_format, render
 from .server import MODES, adapter_refused, adapter_refused_kind, default_mode
 
@@ -51,7 +51,7 @@ def build(mode, md, vllm_model=None, gguf=None, ollama_model=None, ollama_url="h
         if not path:
             raise SystemExit("mode gguf needs --gguf <file.gguf> (or gguf@<file.gguf>)")
         return GGUFBackend(md, path)
-    if mode in ("tpu", "tpu-fp32"):  # Google TPU (basal[tpu]); tpu-fp32: the same engine in fp32 (parity reference)
+    if mode in ("tpu", "tpu-fp32"):  # Google TPU (basal-engine[tpu]); tpu-fp32: the same engine in fp32 (parity reference)
         from .tpu import TPUBackend
         return TPUBackend(md, "float32" if mode == "tpu-fp32" else "bfloat16", warm=False, **ad)
     if mode.startswith("vllm@"):  # vllm@<preset>: basal-serve --mode vllm --vllm-preset <preset>
@@ -154,13 +154,7 @@ def numbered_questions(paths, n, seed=0):
         paths = [paths]
     qs = []
     for p in paths:
-        for i, line in enumerate(read_lines(p), 1):
-            if not line.strip():
-                continue
-            try:
-                q = json.loads(line)
-            except ValueError as e:
-                raise ValueError(f"{p}:{i}: not JSON ({e})") from None
+        for i, q in records(p):  # a line that is not JSON: a JSONLError (a ValueError) "<p>:<i>: not JSON (...)"
             if isinstance(q, (str, list)):  # a text or a list is no question: skipped, as it always was
                 continue
             if not isinstance(q, dict):
@@ -303,7 +297,7 @@ def main():
                          "(--modes eager-fp32 mps mlx for fp32 agreement if memory allows). Modes: eager-fp32, eager, "
                          "fast, fast-nocompile, fp8, nvfp4, vllm, vllm@deterministic (--vllm-preset), "
                          "sglang, fast-exit@off|0.999|0.995|0.99|0.98; Apple Silicon: mlx, mlx-q8, mps; GGUF: gguf, "
-                         "gguf@<file.gguf>, ollama, llamacpp; AMD Strix Halo: strix; Google TPU (basal[tpu]): tpu, "
+                         "gguf@<file.gguf>, ollama, llamacpp; AMD Strix Halo: strix; Google TPU (basal-engine[tpu]): tpu, "
                          "tpu-fp32")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS,
                     help="JSONL file(s) with simple items (default: the bundled examples, 44 items)")
@@ -312,8 +306,8 @@ def main():
     ap.add_argument("--out", default=None, help="write results as JSON")
     ap.add_argument("--mlx-packed", dest="mlx_packed", action="store_true",
                     help="mlx modes: the packed forward of short Llama groups (basal-serve --mlx-packed)")
-    ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal"], default="mlx-lm",
-                    help="mlx modes: mlx-lm's forward (default) or basal's own (basal-serve --mlx-forward basal)")
+    ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal", "metal"], default="mlx-lm",
+                    help="mlx modes: mlx-lm's forward (default), basal's own, or pure-Metal kernels (3.0.1)")
     a = ap.parse_args()
     a.modes = a.modes or default_modes(a.model)
     adapter = adapter_module.read(a.adapter) if a.adapter else None
@@ -366,7 +360,7 @@ def main():
               f"{float('nan') if r['mem_gb'] is None else r['mem_gb']:>6.1f}")
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(rows, indent=1, allow_nan=False), encoding="utf-8")
+        write_json(a.out, rows, indent=1)
 
 
 if __name__ == "__main__":

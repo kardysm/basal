@@ -10,8 +10,10 @@ reads the same state again, which basal-serve --state-cache-gb keeps.
 
   basal-navigate build docs/ -o tree.jsonl                 (basal/navtree.py; Markdown, HTML, text or JSONL documents)
   basal-navigate search tree.jsonl "How do I renew my licence?" --url http://127.0.0.1:8000
+  basal-navigate calibrate tree.jsonl labels.jsonl -o cutoff.json   (basal/navcut.py: how many pages to open, from your
+                                                                     labelled queries; then search --levels @cutoff.json)
 
-  from basal.client import Basal
+  from basal_sdk import Basal
   from basal.navigate import Navigator, Tree
   nav = Navigator(Basal("http://127.0.0.1:8000", timeout=600), Tree.load("tree.jsonl"), levels=[{"keep": 10}])
   hits = nav.search("How do I renew my licence?")["passages"]       # [{"id", "score", "choice"?, "text"}, ...]
@@ -25,8 +27,8 @@ Budgets (`levels`, one per depth, the last one repeats): "keep" (at most this ma
 with at least this probability, always at least one), "sure" (only the top branch when its probability is at least
 this), "chunk" (candidates per request). `pin`: node ids always kept at their level, also when a branch above them
 was pruned (a conversation's recently used pages, or its help center); `extra`: passage ids added to the last stage
-(e.g. a dense retriever's top passages). `final`: "top" (the choice shortlist, 0 = none), "chunk" (0 = one shared context when it fits the
-model's context), "multiply" (a passage's score times its page's), "choice_context" (basal/rank.py), "per_page"
+(e.g. a dense retriever's top passages). `final`: "top" (the choice shortlist, 0 = none), "chunk" (0 = one shared context when its
+state has at most rank.SHARED_TOKENS tokens and it fits the model's context and --max-prompt-mb), "multiply" (a passage's score times its page's), "choice_context" (basal/rank.py), "per_page"
 (passages per page by the page's rank, e.g. [[3, 0], [10, 10], [30, 3]]: every passage of the top 3 pages, the first
 10 of pages 4-10, the first 3 of pages 11-30).
 
@@ -41,9 +43,9 @@ import json
 import sys
 import time
 
+from .jsonl import JSONLError, records, write
 from .prompt import lang_of
 from .rank import chunks
-from .textio import open_text
 
 LABELS = {
     "en": {"topic": ("Topic", "Topics"), "page": ("Page", "Pages"), "section": ("Section", "Sections"),
@@ -95,6 +97,9 @@ class Tree:
         for n, x in enumerate(nodes):
             if not isinstance(x, dict) or not isinstance(x.get("id"), str) or not isinstance(x.get("text"), str):
                 raise ValueError(f"node {n}: needs a string id and a string text")
+            if not isinstance(x.get("parent"), (str, type(None))):  # ([] or {} cannot be looked up as an id)
+                raise ValueError(f"node {n}: parent must be a node id (a string) or null, not "
+                                 f"{type(x['parent']).__name__}")
             if x["id"] in self.nodes:
                 raise ValueError(f"node {n}: duplicate id {x['id']!r}")
             self.nodes[x["id"]] = x
@@ -114,13 +119,12 @@ class Tree:
 
     @classmethod
     def load(cls, path):
-        with open_text(path) as f:  # a BOM (Notepad) or UTF-16 (PowerShell 5) too
-            return cls(json.loads(line) for line in f if line.strip())
+        """A BOM (Notepad) or UTF-16 (PowerShell 5) too; a line that is not JSON: a JSONLError with its place."""
+        return cls(rec for _, rec in records(path))
 
     def save(self, path):
-        with open(path, "w", encoding="utf-8") as f:
-            for i in sorted(self.nodes, key=self.pos.get):
-                f.write(json.dumps(self.nodes[i], ensure_ascii=False) + "\n")
+        """The nodes in reading order, the file whole or not at all (an interrupted build leaves the old tree)."""
+        write(path, (self.nodes[i] for i in sorted(self.nodes, key=self.pos.get)))
 
     @property
     def roots(self):
@@ -131,15 +135,18 @@ class Tree:
 
     def leaves(self, i):
         """The passages under node i (or i itself), in reading order."""
-        out, stack = [], [i]
+        return list(self.iter_leaves(i))
+
+    def iter_leaves(self, i):
+        """leaves(i) one at a time: a reader that stops early does not walk the rest of the subtree."""
+        stack = [i]
         while stack:
             j = stack.pop()
             kids = self.children.get(j)
             if kids:
                 stack += reversed(kids)
             else:
-                out.append(j)
-        return out
+                yield j
 
     def title(self, i):
         x = self.nodes[i]
@@ -158,6 +165,21 @@ class Tree:
     def shown(self, i):
         x = self.nodes[i]
         return f"[{x['path']}] {x['text']}" if x.get("path") else x["text"]
+
+
+def check_level(n, b):
+    """Level n's budget, before a search uses it: keep a whole number of at least 1, min_p and sure numbers from 0 to 1
+    (or null), chunk a whole number of at least 0; ValueError naming the level and the field (other keys are left)."""
+    def whole(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+    if "keep" in b and not (whole(b["keep"]) and b["keep"] >= 1):
+        raise ValueError(f"level {n}: keep must be a whole number of at least 1, not {b['keep']!r}")
+    for k in ("min_p", "sure"):
+        v = b.get(k)
+        if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1):
+            raise ValueError(f"level {n}: {k} must be a number from 0 to 1 (or null), not {v!r}")
+    if "chunk" in b and not (whole(b["chunk"]) and b["chunk"] >= 0):
+        raise ValueError(f"level {n}: chunk must be a whole number of at least 0, not {b['chunk']!r}")
 
 
 def select(ranking, budget):
@@ -190,7 +212,7 @@ def _text_of(query):
 
 
 class Navigator:
-    """Search a Tree through a basal-serve (client: basal.client.Basal, or any object with request(body) -> the
+    """Search a Tree through a basal-serve (client: basal_sdk.Basal, or any object with request(body) -> the
     response). levels: budgets per depth (the last one repeats); final: the last stage's settings; style "question" or
     "dialog" (default: dialog for a list of turns); lang "en" / "pl" (default: from the query); wording: your own
     question templates {kind: "... {candidate} ...", "choice": "..."}; order: "state_first" or "candidates_first";
@@ -201,6 +223,8 @@ class Navigator:
                  order="state_first", turns=6, split_at=0):
         self.client, self.tree, self.split_at = client, tree, split_at
         self.levels = [dict(b) for b in (levels or [LEVEL])]
+        for n, b in enumerate(self.levels):
+            check_level(n, b)
         self.final = {**FINAL, **(final or {})}
         self.style, self.lang, self.wording, self.chunk, self.order, self.turns = style, lang, wording or {}, chunk, \
             order, turns
@@ -232,9 +256,11 @@ class Navigator:
         parts = self.parts(qs, chunk, top) if self.split_at else [qs]
         if len(parts) == 1:  # one request per level (the default)
             out = self.client.request({"state": state, "questions": qs, "lang": lang})
-            ranking = sorted(((e["key"], e["score"], e.get("choice")) for a in out["answers"].values()
-                              for e in a["ranking"]), key=lambda x: -x[1]) if len(qs) > 1 else \
-                [(e["key"], e["score"], e.get("choice")) for a in out["answers"].values() for e in a["ranking"]]
+            ranks = [[(e["key"], e["score"], e.get("choice")) for e in a["ranking"]]
+                     for a in out["answers"].values()]
+            # Compare the current head of each group so the server's within-group choice order survives.
+            import heapq
+            ranking = list(heapq.merge(*ranks, key=lambda e: -e[1]))
             return ranking, out["usage"].get("requests", 1)
         rankings, n_req = {name: [] for name in qs}, 0
         for part in parts:
@@ -282,6 +308,7 @@ class Navigator:
     def cap(self, pool, rank_of, keep=()):
         """The passages of each judged page within its rank's allowance (final "per_page"); a page ranked beyond the
         last bound adds none; passages without a judged ancestor and pinned passages (keep) are kept."""
+        keep = {leaf for pinned in keep for leaf in self.tree.iter_leaves(pinned)}
         out, used = [], {}
         for x in pool:
             if x in keep:
@@ -299,9 +326,12 @@ class Navigator:
                 used[p] = used.get(p, 0) + 1
         return out
 
-    def search(self, query, k=10, pin=(), extra=()):
+    def search(self, query, k=10, pin=(), extra=(), trace=None, depth_limit=None):
         """The best passages for a query (a question, or a conversation: a list of turns {"role", "text"} or strings)
-        -> {"passages": [{"id", "score", "choice"?, "text"}], "stages": [...], "latency_ms"}."""
+        -> {"passages": [{"id", "score", "choice"?, "text"}], "stages": [...], "latency_ms"}. trace: a list that gets
+        each level's {"depth", "ranking": [(id, score)] best first (None when the level fitted its budget, unasked),
+        "kept"}; depth_limit: stop after that depth's level, with no last stage (no passages): basal/navcut.py's
+        calibration reads the levels as a search makes them."""
         t0 = time.perf_counter()
         tree = self.tree
         lang = self.lang or lang_of(_text_of(query))
@@ -321,6 +351,7 @@ class Navigator:
                 break
             b = self.levels[min(depth, len(self.levels) - 1)]
             t1, n_req = time.perf_counter(), 0
+            ranking = None
             if len(inner) <= b.get("keep", LEVEL["keep"]) and b.get("min_p") is None and b.get("sure") is None:
                 kept = inner  # the whole level fits the budget: no request
             else:
@@ -334,6 +365,11 @@ class Navigator:
             kept = sorted(set(kept) | (set(pin) & set(inner)), key=tree.pos.get)
             stages.append({"depth": depth, "candidates": len(inner), "kept": kept, "requests": n_req,
                            "ms": round((time.perf_counter() - t1) * 1000, 2)})
+            if trace is not None:
+                trace.append({"depth": depth, "ranking": None if ranking is None else [(i, s) for i, s, _ in ranking],
+                              "kept": kept})
+            if depth_limit is not None and depth >= depth_limit:
+                return {"passages": [], "stages": stages, "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}
             frontier = [c for i in kept for c in tree.children[i]]
             depth += 1
         if self.final.get("per_page"):  # passages per page by the page's rank: [[up to rank, at most n (0 = all)]]
@@ -372,14 +408,24 @@ def parser():
     ap = argparse.ArgumentParser(prog="basal-navigate", description="Retrieval by navigating a document tree with "
                                  "typed decisions (experimental): build a tree, then search it through basal-serve")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build", help="a tree (JSONL) from Markdown, HTML, text or JSONL documents (basal/navtree.py)")
-    b.add_argument("inputs", nargs="+", help="files or folders (.md, .markdown, .html, .htm, .txt, .jsonl)")
+    b = sub.add_parser("build", help="a tree (JSONL) from Markdown, HTML, text, JSONL or PDF documents "
+                                     "(basal/navtree.py)")
+    b.add_argument("inputs", nargs="+", help="files or folders (.md, .markdown, .html, .htm, .txt, .jsonl, .pdf: "
+                                             "needs basal-engine[pdf])")
     b.add_argument("-o", "--out", required=True, help="the tree file to write (JSONL)")
     b.add_argument("--split-long", type=int, default=0, metavar="N",
                    help="a section level under pages with more than N passages (default: none)")
-    b.add_argument("--group-dirs", action="store_true", help="folders become topics above their pages")
+    b.add_argument("--group-dirs", action="store_true",
+                   help="folders become topics above their pages (a PDF: a topic above its pages)")
+    from .pdf import LIMITS
+    b.add_argument("--pdf-max-mb", dest="pdf_max_mb", type=float, default=LIMITS["max_mb"], metavar="MB",
+                   help="a larger PDF is refused before it is read (default %(default)s)")
+    b.add_argument("--pdf-max-pages", dest="pdf_max_pages", type=int, default=LIMITS["max_pages"], metavar="N",
+                   help="a PDF with more pages is refused (default %(default)s)")
+    b.add_argument("--pdf-seconds", dest="pdf_seconds", type=float, default=LIMITS["seconds"], metavar="S",
+                   help="the time a PDF may take to read, else it is refused (default %(default)s)")
     b.add_argument("--clusters", type=int, default=0, metavar="K",
-                   help="topics by k-means over the pages (needs basal[navigate]); 0 = none")
+                   help="topics by k-means over the pages (needs basal-engine[navigate]); 0 = none")
     b.add_argument("--max-children", type=int, default=0, metavar="M",
                    help="with --clusters: split a topic of more than M pages again (recursive k-means)")
     b.add_argument("--max-chars", type=int, default=2000, help="split longer passages (default 2000 characters)")
@@ -395,7 +441,9 @@ def parser():
     s.add_argument("--k", type=int, default=10, help="passages returned (default 10)")
     s.add_argument("--keep", type=int, default=None, help="branches kept at every level (default 10)")
     s.add_argument("--levels", default=None, help='budgets per depth as JSON, e.g. \'[{"keep": 2, "sure": 0.8}, '
-                   '{"keep": 10}]\'')
+                   '{"keep": 10}]\', or @FILE: such a list, or the cut-off of basal-navigate calibrate')
+    s.add_argument("--force", action="store_true",
+                   help="use a --levels @FILE cut-off fitted on another model (its scores are that model's)")
     s.add_argument("--top", type=int, default=FINAL["top"], help="the final choice shortlist (0 = none)")
     s.add_argument("--final-chunk", type=int, default=FINAL["chunk"],
                    help="passages per request in the last stage (0 = one shared context when it fits)")
@@ -412,31 +460,166 @@ def parser():
     s.add_argument("--style", choices=["question", "dialog"], default=None)
     s.add_argument("--lang", choices=["en", "pl"], default=None)
     s.add_argument("--json", action="store_true", help="print the whole result as JSON")
+    c = sub.add_parser("calibrate", help="a cut-off for how many pages a search opens, fitted on labelled queries so "
+                       "that the answer's page is opened with a stated probability (basal/navcut.py)")
+    c.add_argument("tree", help="the tree file (JSONL)")
+    c.add_argument("labels", help='JSONL: {"id"?, "query" | "turns", "pages": [page ids] | "passages": [ids]} per line')
+    c.add_argument("-o", "--out", required=True, help="the cut-off file to write (for search --levels @FILE)")
+    c.add_argument("--coverage", type=float, default=0.9,
+                   help="the probability that a query's answer page is opened (default %(default)s)")
+    c.add_argument("--max-keep", dest="max_keep", type=int, default=50,
+                   help="at most this many branches opened at a calibrated level (default %(default)s)")
+    c.add_argument("--cert-share", dest="cert_share", type=float, default=0.5,
+                   help="the share of the labelled queries kept out of the fit to measure it (default %(default)s)")
+    c.add_argument("--seed", type=int, default=0, help="of the FIT / CERT split")
+    c.add_argument("--levels", default=None,
+                   help="the levels below the answer pages, and the budget the report compares with, as JSON "
+                        "(default: keep 10)")
+    for p in (c,):
+        p.add_argument("--url", default="http://127.0.0.1:8000", help="basal-serve (default %(default)s)")
+        p.add_argument("--api-key", default=None)
+        p.add_argument("--timeout", type=float, default=600)
+        p.add_argument("--chunk", type=int, default=50, help="candidates per request at the levels")
+        p.add_argument("--order", choices=["state_first", "candidates_first"], default="state_first")
+        p.add_argument("--style", choices=["question", "dialog"], default=None)
+        p.add_argument("--lang", choices=["en", "pl"], default=None)
     return ap
+
+
+def _tree(path):
+    """The tree file, or SystemExit with what is wrong in it."""
+    try:
+        return Tree.load(path)
+    except JSONLError as e:
+        raise SystemExit(f"basal-navigate: {e}") from None
+    except ValueError as e:  # a node without an id or a text, a duplicate id, a cycle
+        raise SystemExit(f"basal-navigate: {path}: {e}") from None
+
+
+ORDER_WARNING = ("basal-navigate: the server keeps its states on disk (--state-cache-dir), but --order state_first "
+                 "puts the query before each list, so no list is shared between queries or read back for a later "
+                 "one; --order candidates_first shares them (docs/NAVIGATE.md)")
+
+
+def _warn_order(client):
+    """search --order state_first against a server with a disk tier (GET /v1/capabilities, 3.0): one line on stderr.
+    A server that does not say (before 3.0), or a client without capabilities(), is not warned about."""
+    import httpx
+
+    from basal_sdk.client import BasalError
+    ask = getattr(client, "capabilities", None)
+    if ask is None:
+        return
+    try:
+        caps = ask()
+    except (BasalError, httpx.HTTPError, ValueError):
+        return
+    if ((caps.get("state_cache") if isinstance(caps, dict) else None) or {}).get("disk"):
+        print(ORDER_WARNING, file=sys.stderr)
+
+
+def _per_page(text):
+    """--per-page: [[up to rank, at most n passages (0: all)], ...], or SystemExit saying what is wrong."""
+    try:
+        pp = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"basal-navigate: --per-page: not JSON: {e}") from None
+    if not isinstance(pp, list) or not all(
+            isinstance(x, list) and len(x) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                                                        for v in x) for x in pp):
+        raise SystemExit(f"basal-navigate: --per-page: a list of [up to rank, at most n] pairs of whole numbers "
+                         f"([[3, 0], [10, 10]]), not {text}")
+    return pp
+
+
+def _query_line(q, where):
+    """A --queries line -> (its query or turns, pin, extra), or SystemExit naming the line and what is wrong: "query"
+    a text or "turns" a list of texts or {"role", "text"}; "pin" and "extra" lists of node ids (null: none)."""
+    query = q.get("turns") or q.get("query")
+    if isinstance(query, list):
+        if not all(isinstance(t, str) or isinstance(t, dict) and isinstance(t.get("text"), str) for t in query):
+            raise SystemExit(f'basal-navigate: {where}: "turns" must be a list of texts or {{"role", "text"}} objects')
+    elif not isinstance(query, str) or not query:
+        raise SystemExit(f'basal-navigate: {where}: needs a "query" (a text) or "turns" (a list)')
+    ids = []
+    for k in ("pin", "extra"):
+        v = q.get(k) or []
+        if not isinstance(v, list) or not all(isinstance(i, str) for i in v):
+            raise SystemExit(f'basal-navigate: {where}: "{k}" must be a list of node ids')
+        ids.append(v)
+    return query, *ids
+
+
+def _calibrate(a):
+    from basal_sdk.client import Basal
+    from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
+    tree = _tree(a.tree)
+    settings = {"style": a.style, "lang": a.lang, "chunk": a.chunk, "order": a.order}
+    try:
+        labels = read_labels(a.labels, tree)
+        base = load_levels(a.levels) if a.levels else None
+        with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
+            model = model_entry(client)
+            result = calibrate(client, tree, labels, a.coverage, a.max_keep, base, settings, a.cert_share, a.seed)
+    except (CutoffError, ValueError) as e:
+        raise SystemExit(f"basal-navigate calibrate: {e}") from None
+    write_file(a.out, result, a.coverage, a.labels, a.tree, model, settings, a.seed, a.cert_share)
+    for f in result["fitted"]:
+        lost = (f"; {f['lost']} lost at the levels above, the server's scores having moved since the last pass"
+                if f.get("lost") else "")
+        print(f"depth {f['depth']}: {f['n']} FIT queries, cut-off {f['threshold']:.4f} (the {f['k']}-th smallest "
+              f"answer score, miscoverage {f['alpha']:.4g}{lost})", file=sys.stderr)
+    r = result["report"]
+    for name in ("cert_cutoff", "cert_given_levels"):
+        if name in r:
+            x = r[name]
+            print(f"{'CERT, cut-off' if name == 'cert_cutoff' else 'CERT, the given levels'}: coverage "
+                  f"{x['coverage']:.3f} over {x['queries']} queries, pages opened mean {x['pages_mean']}, p90 "
+                  f"{x['pages_p90']}, max {x['pages_max']}", file=sys.stderr)
+    print(f"{a.out}: levels {json.dumps(result['levels'])}", file=sys.stderr)
 
 
 def main(argv=None):
     a = parser().parse_args(argv)
     if a.cmd == "build":
         from .navtree import build
-        nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
-                      max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
-                      skip=[a.out])
+        try:  # a document that cannot be read (its file and line); nothing is written then
+            nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
+                          max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
+                          skip=[a.out], pdf={"max_mb": a.pdf_max_mb, "max_pages": a.pdf_max_pages,
+                                             "seconds": a.pdf_seconds})
+        except ValueError as e:
+            raise SystemExit(f"basal-navigate build: {e}") from None
         tree = Tree(nodes)
-        tree.save(a.out)
+        try:  # (a text the file cannot hold, such as a lone surrogate from a JSONL document's "\ud800")
+            tree.save(a.out)
+        except ValueError as e:
+            raise SystemExit(f"basal-navigate build: {e}") from None
         kinds = {}
         for x in tree.nodes.values():
             kinds[x.get("kind")] = kinds.get(x.get("kind"), 0) + 1
         print(f"{a.out}: " + ", ".join(f"{n} {k}" for k, n in kinds.items()), file=sys.stderr)
         return
-    from .client import Basal
+    if a.cmd == "calibrate":
+        return _calibrate(a)
+    from basal_sdk.client import Basal
+    from .navcut import CutoffError, load_levels
     if (a.query is None) == (a.queries is None):
         raise SystemExit("give a query or --queries")
-    levels = json.loads(a.levels) if a.levels else [{"keep": a.keep or LEVEL["keep"]}]
     final = {"top": a.top, "chunk": a.final_chunk, "multiply": a.multiply, "choice_context": a.choice_context,
-             **({"per_page": json.loads(a.per_page)} if a.per_page else {})}
+             **({"per_page": _per_page(a.per_page)} if a.per_page else {})}
+    tree = _tree(a.tree)
     with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
-        nav = Navigator(client, Tree.load(a.tree), levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
+        if a.order == "state_first":
+            _warn_order(client)
+        try:  # (a cut-off file is checked against the served model, the tree and these settings)
+            levels = load_levels(a.levels, client, a.tree, {"style": a.style, "lang": a.lang, "chunk": a.chunk,
+                                                            "order": a.order}, a.force,
+                                 warn=lambda m: print(m, file=sys.stderr)) if a.levels else \
+                [{"keep": a.keep or LEVEL["keep"]}]
+        except (CutoffError, ValueError) as e:
+            raise SystemExit(f"basal-navigate: {e}") from None
+        nav = Navigator(client, tree, levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
                         split_at=a.split_at)
         if a.query is not None:
             r = nav.search(a.query, k=a.k)
@@ -447,16 +630,16 @@ def main(argv=None):
                 print(f"{n:>3}  {h['score']:.3f}  {h['id']}  {h['text'][:100]}")
             print(f"{r['latency_ms']:.0f} ms, {sum(s['requests'] for s in r['stages'])} requests", file=sys.stderr)
             return
-        with open_text(a.queries) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                q = json.loads(line)
-                r = nav.search(q.get("turns") or q["query"], k=a.k, pin=q.get("pin", ()), extra=q.get("extra", ()))
+        try:  # read as they go (a pipe too); a line that is not a JSON object stops it with its place
+            for n, q in records(a.queries, objects=True):
+                query, pin, extra = _query_line(q, f"--queries {a.queries}:{n}")
+                r = nav.search(query, k=a.k, pin=pin, extra=extra)
                 print(json.dumps({"id": q.get("id"), "passages": [h["id"] for h in r["passages"]],
                                   "scores": [h["score"] for h in r["passages"]], "latency_ms": r["latency_ms"],
                                   "stages": [{k: v for k, v in s.items() if k != "kept"} for s in r["stages"]]},
                                  ensure_ascii=False), flush=True)
+        except JSONLError as e:
+            raise SystemExit(f"basal-navigate: --queries {e}") from None
 
 
 if __name__ == "__main__":

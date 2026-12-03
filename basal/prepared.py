@@ -4,7 +4,8 @@ at every later start, so a server starts warm and with the same kernels every ti
 A start compiles the engine's layer functions (torch.compile / Inductor: code generation and the autotuning of its
 kernels by timing) and, for Qwen3.5 models, times fla's Triton kernels at their first launch. That is most of the
 150-600 s a server needs before it answers, and the timing can pick other kernels in another start (other last bits).
-`basal-prepare` starts the engine once (its warm-up runs every graph shape) and writes into one directory:
+`basal-prepare` starts the engine once (its warm-up compiles every graph family at its first shapes, where every
+compile happens, and captures every shape; Qwen3.5 warms every shape) and writes into one directory:
 
 - inductor.bin: Inductor's cache artifacts (torch.compiler.save_cache_artifacts: compiled graphs, Triton kernels and
   autotuning results);
@@ -40,7 +41,7 @@ FILES = ("inductor.bin", "fla_configs.json", "manifest.json")
 # The compiled-code version, the basal version in the key: bump it when a release changes compiled / graph code (the
 # engine's layer functions); a patch that only changes Python around it keeps it, so the directories shipped in the
 # model repositories still load (2.5.1 keeps 2.5.0's). A new minor release sets its own (tests/test_prepared.py).
-PREPARED_ENGINE = "2.8.0"
+PREPARED_ENGINE = "3.0.0"
 
 
 def cache_root():
@@ -319,7 +320,7 @@ def main(argv=None):
                     help="write into the local model directory, as prepared/<key> (to ship with the model: basal-serve "
                          "--prepared auto finds it there, also in the model's Hugging Face repository)")
     a, rest = ap.parse_known_args(argv)
-    from .server import MODES, Server, add_engine_args, default_mode, parser, refuse_lean_flex
+    from .server import MODES, Server, add_engine_args, compiler_refused, default_mode, parser, refuse_lean_flex
     s = parser().parse_args(rest + ["--prepared", "off"])  # (this start compiles what a later one loads)
     if a.into_model and (a.out or not Path(s.model).is_dir()):
         raise SystemExit("--into-model: give --model as a local model directory, without --out")
@@ -331,6 +332,9 @@ def main(argv=None):
     if kind not in ("graph", "exit") or not comp:
         raise SystemExit(f"basal-prepare: --mode {s.mode} compiles nothing to prepare (the CUDA graph engine's "
                          "compiled modes: fast, fp8, nvfp4, ...)")
+    why = compiler_refused(s.mode, s.model, s.revision)  # (as basal-serve: before the model loads)
+    if why:
+        raise SystemExit(why)
     defaults = vars(add_engine_args(argparse.ArgumentParser()).parse_args([]))
     keyed = ("model", "revision", "mode", "dtype", "attn", "prepared")  # (mode, dtype and attention are in the key)
     flags = {k: v for k, v in sorted(vars(s).items()) if k in defaults and k not in keyed and v != defaults[k]}

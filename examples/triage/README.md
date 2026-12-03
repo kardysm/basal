@@ -42,7 +42,7 @@ helpdesk / e-mail / form ──> webhook (app.py) ──> basal-serve ──> an
 Install basal ([docs/INSTALL.md](../../docs/INSTALL.md)), then start a server with the command for your hardware:
 
 ```bash
-# Mac (Apple Silicon), extra basal[mlx]
+# Mac (Apple Silicon), extra basal-engine[mlx]
 basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
 
 # NVIDIA GPU
@@ -188,10 +188,10 @@ appears, or every few months on fresh labelled tickets.
 
 ## 6. Connect it to other applications
 
-**Python (your backend)**, with the client `basal.client`:
+**Python (your backend)**, with the client `basal_sdk` (basal-sdk):
 
 ```python
-from basal.client import Basal
+from basal_sdk import Basal
 import run   # examples/triage/run.py: triage_questions, predicted
 
 b = Basal("http://127.0.0.1:8000", retries=2)          # api_key="..." when the server uses --api-keys
@@ -234,7 +234,7 @@ basal-run --preset triage --lang pl --input export.jsonl --output answers.jsonl 
 **Agents (LangChain, LlamaIndex, CrewAI, MCP)**:
 
 ```python
-from basal.adapters import langchain_tool
+from basal_sdk.adapters import langchain_tool
 triage = langchain_tool("http://127.0.0.1:8000", preset="triage", lang="pl")   # the agent passes the ticket only
 ```
 

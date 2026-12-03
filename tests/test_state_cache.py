@@ -176,6 +176,83 @@ def test_states_are_continued_under_the_launch_lock_only_with_the_flag(monkeypat
     assert held == [lock] and be.state_cache.stats()["prefix_hits"] == 1
 
 
+def test_state_cache_dir_is_refused_off_posix(monkeypatch, tmp_path):
+    """--state-cache-dir needs POSIX file owners, modes, locks and directory descriptors: where they are missing
+    (Windows) basal-serve refuses it at option validation, before the model loads, and the disk tier itself too."""
+    import basal.server as server_module
+    from basal import state_disk
+    from basal.server import Server, parser
+    monkeypatch.setattr(server_module, "state_disk_supported", lambda: False)
+    monkeypatch.setattr("basal.engine.AutoTokenizer.from_pretrained", lambda *a, **k: pytest.fail("loaded first"))
+    with pytest.raises(SystemExit, match=r"needs a POSIX system \(Linux, macOS\); on Windows run without it"):
+        Server(parser().parse_args(["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir",
+                                    str(tmp_path / "d")]))
+    monkeypatch.setattr(state_disk, "fcntl", None)
+    assert not state_disk.supported()
+    with pytest.raises(ValueError, match=r"needs a POSIX system \(Linux, macOS\)"):
+        state_disk.DiskTier(tmp_path / "d", 1 << 20, "sig", lambda t: b"k" * 16, lambda t: [], lambda n, kv: None)
+    assert not (tmp_path / "d").exists()
+
+
+SHARING_OFF = ": with --orders 1 and --soam off the engine shares no prefix, so it caches none"
+
+
+def built_server(monkeypatch, tmp_path, args, name="GraphBackend"):
+    """basal-serve's start-up with these arguments up to its engine (name in basal.server), which is not built ->
+    (the engine's keyword arguments, the warnings printed that a flag is not used)."""
+    import io
+    import json
+    from contextlib import redirect_stdout
+
+    import basal.server as server_module
+
+    class Built(Exception):
+        pass
+
+    def backend(md, dtype, quant=None, compile=False, **kw):
+        raise Built(kw)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+    monkeypatch.setattr(server_module, "resolve", lambda *_, **__: tmp_path)
+    monkeypatch.setattr(server_module, name, backend)
+    out = io.StringIO()
+    with redirect_stdout(out), pytest.raises(Built) as e:
+        server_module.Server(server_module.parser().parse_args(["--model", "m"] + args))
+    return e.value.args[0], [ln for ln in out.getvalue().splitlines() if "not used" in ln]
+
+
+@pytest.mark.parametrize("flags, named", [
+    (["--state-cache-gb", "4"], "--state-cache-gb is"),
+    (["--prefix-cache", "on"], "--prefix-cache is"),
+    (["--state-cache-gb", "4", "--prefix-cache", "on"], "--state-cache-gb and --prefix-cache are"),
+    (["--state-cache-gb", "4", "--state-cache-dir", "DIR"], "--state-cache-gb and --state-cache-dir are"),
+    (["--state-cache-gb", "4", "--prefix-cache", "on", "--state-cache-dir", "DIR"],
+     "--state-cache-gb, --prefix-cache and --state-cache-dir are"),
+])
+def test_caches_without_prefix_sharing_are_named(monkeypatch, tmp_path, flags, named):
+    """--orders 1 with --soam off: the graph engine shares no prefix, so it caches no state or prefix; basal-serve
+    names the cache flags given in one start-up line, before the engine is built. With prefix sharing on (SOAM, or two
+    option orders) nothing is printed. They used to be dropped silently."""
+    flags = [str(tmp_path / "states") if f == "DIR" else f for f in flags]
+    for sharing, shared in ((["--orders", "1", "--soam", "off"], False), (["--orders", "1", "--soam", "on"], True),
+                            (["--orders", "2", "--soam", "off"], True)):
+        kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast"] + sharing + flags)
+        assert kw["shared"] is shared
+        assert lines == ([] if shared else [f"basal: warning: {named} not used{SHARING_OFF}"])
+    kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast", "--orders", "1", "--soam", "off"])
+    assert lines == []  # (no cache flag given)
+
+
+def test_a_state_cache_in_the_early_exit_engine_is_named(monkeypatch, tmp_path):
+    """--mode fast-exit keeps no state cache: --state-cache-gb is named in one start-up warning (not refused, so a 2.8
+    start command keeps starting); without it nothing is printed."""
+    kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast-exit", "--state-cache-gb", "4"],
+                             "ExitGraphBackend")
+    assert "state_cache_gb" not in kw
+    assert lines == ["basal: warning: --state-cache-gb is not used: the early-exit engine (--mode fast-exit) keeps no "
+                     "state cache"]
+    assert built_server(monkeypatch, tmp_path, ["--mode", "fast-exit"], "ExitGraphBackend")[1] == []
+
+
 def test_state_cache_lock_flag():
     from basal.server import Server, parser
     assert parser().parse_args([]).state_cache_lock == "off"
@@ -184,6 +261,62 @@ def test_state_cache_lock_flag():
         Server(parser().parse_args(["--mode", "fast", "--state-cache-lock", "on"]))
     with pytest.raises(SystemExit, match="--state-cache-lock on needs --state-cache-gb"):
         Server(parser().parse_args(["--mode", "eager", "--state-cache-gb", "4", "--state-cache-lock", "on"]))
+
+
+@pytest.mark.parametrize("qwen35", [False, True])
+def test_compiled_calls_run_beside_a_compile_in_another_thread(tmp_path, qwen35):
+    """A graph engine calls compiled functions from several threads (two engine calls in flight, the lanes) while one
+    of them may compile (a cached state continued at a new length, a shape no graph has). torch 2.11's FX tracing flag,
+    which AOTAutograd sets while it traces a new graph, is one for the whole process, and while it was set Dynamo
+    refused every other thread's compiled calls ("FX to symbolically trace a dynamo-optimized function"): the rare
+    HTTP 500 under --mode fast with --state-cache-gb. A graph engine (Llama / Gemma 4, Qwen3.5) lets those calls run
+    their compiled code, without a lock: none fails beside a compile loop, and each gives the same result."""
+    import json
+    import threading
+    import types
+
+    import torch._dynamo
+    if qwen35:
+        (tmp_path / "config.json").write_text(json.dumps(
+            {"model_type": "qwen3_5_text", "layer_types": ["linear_attention", "full_attention"]}))
+    with torch._dynamo.config.patch(force_compile_during_fx_trace=False):  # as in a new process (undone after)
+        try:
+            GraphBackend(str(tmp_path))  # no model there: it stops after the process-wide settings
+        except Exception:
+            pass
+        forced = torch._dynamo.config.force_compile_during_fx_trace
+
+        @torch.compile(backend="aot_eager")
+        def warm(x):
+            return torch.sin(x) * 2 + 1
+
+        x = torch.randn(64)
+        ref = warm(x).clone()
+        done, results = threading.Event(), []
+
+        def calls():
+            while not done.is_set():
+                try:
+                    results.append(torch.equal(warm(x), ref))
+                except RuntimeError as e:
+                    results.append(str(e))
+
+        def new(y):
+            return torch.cos(y) * 2 - y
+
+        t = threading.Thread(target=calls)
+        t.start()
+        try:
+            for i in range(4):  # a new code object each time, so a new graph: AOTAutograd traces it with torch.fx
+                code = new.__code__.replace(co_name=f"new{i}")
+                torch.compile(types.FunctionType(code, new.__globals__, closure=new.__closure__),
+                              backend="aot_eager")(torch.randn(8))
+        finally:
+            done.set()
+            t.join()
+    failed = [r for r in results if r is not True]
+    assert results and not failed, f"{len(failed)} of {len(results)} calls failed: {failed[:1]}"
+    assert forced  # (this loop fails no call on torch 2.13; set there all the same)
 
 
 def test_longest_chooses_best_cached_prefix():
@@ -378,3 +511,51 @@ def test_longest_takes_usable_and_use_together():
     found = c.longest(query, usable=lambda kv, m, n: True, use=lambda key: True)
     assert found[0] == c.key(long_) and found[2] == 700 and c.prefix_hits == 1
     assert c.longest(query)[0] == c.key(long_) and c.prefix_hits == 2
+
+
+def test_shortened_gemma_cache_checks_actual_retained_history():
+    from types import SimpleNamespace
+    from basal.engine import GraphBackend
+
+    gemma = SimpleNamespace(window=512, kv_lens=lambda n: [min(n, 768), n])
+    be = SimpleNamespace(gemma=gemma)
+    full = torch.zeros(1, 720, 2)
+    partial = full[:, 132:]
+    kv = [(partial, partial), (full, full)]
+    assert GraphBackend._usable(be, kv, 300, 720) == 0
+    assert GraphBackend._usable(be, kv, 644, 720) == 644
+    assert GraphBackend._usable(be, [(full, full)] * 2, 300, 720) == 300
+
+
+def test_deep_prefix_trie_readouts_and_parents():
+    from basal.engine import GraphBackend
+    import sys
+    size = 140
+    old = sys.getrecursionlimit()
+    rows = [[7] * n for n in range(1, size + 1)]
+    try:
+        sys.setrecursionlimit(125)
+        ids, pos, _, readouts, parents = GraphBackend._pack(rows)
+    finally:
+        sys.setrecursionlimit(old)
+    assert ids == rows[-1] and pos == list(range(size))
+    assert parents == list(range(-1, size - 1))
+    assert readouts == list(range(size))
+
+
+def test_whole_state_matching_preserves_exact_hits_and_recomputes_edited_roots():
+    rnd = random.Random(821)
+    backend = Stub(tiny())
+    backend.state_cache = StateCache(1e9)
+    backend.state_cache.BLOCK = 4
+    backend.state_cache_match = "whole"
+    state = [1] + [rnd.randrange(3, 50) for _ in range(30)]
+    edited = state[:-2] + [42, 43]
+    first = requests(rnd, state, 1)
+    changed = requests(rnd, edited, 1)
+    backend.run_shared(first)
+    actual = backend.run_shared(changed)
+    assert backend.state_cache.stats()["prefix_hits"] == 0
+    assert backend.state_cache.stats()["entries"] == 2
+    assert backend.run_shared(changed) == actual
+    assert backend.state_cache.stats()["hits"] >= 1

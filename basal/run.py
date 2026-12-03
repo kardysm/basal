@@ -41,6 +41,7 @@ from pathlib import Path
 import httpx
 
 from .cli import add_api_key, headers, positive, refused
+from .jsonl import dumps, finite
 from .textio import open_text
 
 LOCAL = ("id", "gold", "group", "family")  # a line's own fields (as basal-calibrate reads them), never sent
@@ -50,7 +51,7 @@ STOP_AFTER = 16  # --stop-after: lines in a row the server did not answer, after
 
 def to_request(item, early_exit=None, preset=None, lang=None):
     if preset and "questions" not in item and "question" not in item:  # --preset: its questions over the state
-        from .presets import questions
+        from basal_sdk.presets import questions
         item = dict(item, questions=questions(preset, lang, item["state"]))
     if "questions" in item:  # a full request: every field but the line's own
         body = {k: v for k, v in item.items() if k not in LOCAL and not k.startswith("_")}
@@ -247,7 +248,12 @@ async def run(a, transport=None):
                 graded.append(r["correct"])
 
         def write(f, r):
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            try:
+                line = dumps(r)
+            except ValueError as e:  # a NaN or an infinity (another server's answer): no JSON line, so an error line
+                r = failed(finite(r.get("id")), f"the answer cannot be written as JSON: {e}")
+                line = dumps(r)
+            f.write(line + "\n")
             count(r)
 
         held = []  # the last lines the server did not answer, not written yet (written when an answer follows)
@@ -348,14 +354,14 @@ def main():
     add_api_key(ap)
     a = ap.parse_args()
     if a.list_presets:
-        from .presets import names, questions
+        from basal_sdk.presets import names, questions
         for n in names():
             print(n + ": " + ", ".join(questions(n, "en")))
         return
     if not a.input or not a.output:
         ap.error("--input and --output are required")
     if a.preset:
-        from .presets import names
+        from basal_sdk.presets import names
         if a.preset not in names():
             ap.error(f"--preset {a.preset}: one of {', '.join(names())}")
     if a.stop_after < 0:

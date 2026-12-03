@@ -40,7 +40,7 @@ def held_health(stall_s):
 
 
 def test_health_says_stalled_while_an_engine_call_runs_past_stall_s():
-    assert parser().parse_args([]).stall_s is None and parser().parse_args(["--stall-s", "60"]).stall_s == 60
+    assert parser().parse_args(["--stall-s", "60"]).stall_s == 60
     during, after = held_health(0.2)
     assert during.status_code == 503 and during.json()["status"] == "stalled" and during.json()["engine_call_s"] > 0.2
     assert after.status_code == 200 and after.json() == {"status": "ok", "running": 0, "queued": 0}
@@ -102,3 +102,251 @@ def test_metrics_count_the_errors_by_code():
     assert 'basal_request_errors_total{code="INVALID_REQUEST"} 2' in m
     assert 'basal_request_errors_total{code="OVERLOADED"} 1' in m and 'basal_request_errors_total{code="TIMEOUT"} 0' in m
     assert "basal_requests_failed_total 3" in m
+
+
+def stalled_run(monkeypatch, exit_on=False):
+    """A server with --stall-s auto (a 0.3 s floor, so a held engine call stalls at once): request a holds the engine
+    call, b waits in the queue; once the call is past its limit, c comes; then the call is let go and d comes."""
+    from basal.server import Server
+    monkeypatch.setattr(Server, "STALL_FLOOR_S", 0.3)
+    monkeypatch.setattr(Server, "STALL_POLL_S", 0.05)
+    eng = Engine()
+    srv = AppServer(eng)
+    srv.stall_s, srv.stall_exit, srv.kind = "auto", exit_on, "graph"  # (the CUDA graph engine's prior: the floor)
+
+    async def go(c):
+        eng.go.clear()
+        a = asyncio.create_task(c.post("/v1/systemone", json=BODY))
+        while not eng.entered.is_set():
+            await asyncio.sleep(0.01)
+        b = asyncio.create_task(c.post("/v1/systemone", json=BODY))
+        ra, rb = await a, await b  # (both failed by the watchdog while the call still holds the engine)
+        health = await c.get("/health")
+        rc = await c.post("/v1/systemone", json=BODY)
+        eng.go.set()
+        while srv.stalled:
+            await asyncio.sleep(0.02)
+        return ra, rb, health, rc, await c.post("/v1/systemone", json=BODY), await c.get("/health")
+    return srv, asyncio.run(_with_app(srv, go))
+
+
+def test_a_stalled_engine_call_fails_its_requests_and_says_so(monkeypatch, capfd):
+    """--stall-s auto (the default): an engine call past its limit fails its requests and those queued behind it with
+    503 ENGINE_STALLED (Retry-After), prints every thread's stack once, answers /health 503 "stalled" and refuses new
+    requests until the call ends; then the server serves again. Before 3.0 a stuck call wedged the server silently
+    (/health "ok", every request waiting)."""
+    assert parser().parse_args([]).stall_s == "auto" and parser().parse_args(["--stall-s", "off"]).stall_s == "off"
+    assert parser().parse_args([]).stall_exit == "off"
+    srv, (ra, rb, health, rc, rd, after) = stalled_run(monkeypatch)
+    for r in (ra, rb, rc):
+        assert r.status_code == 503 and r.json()["code"] == "ENGINE_STALLED" and r.headers["retry-after"] == "5"
+    assert "past its limit" in ra.json()["error"] and "stalled (--stall-s)" in rc.json()["error"]
+    assert health.status_code == 503 and health.json()["status"] == "stalled"
+    assert rd.status_code == 200 and after.status_code == 200 and srv.stalls == 1
+    err = capfd.readouterr().err
+    assert err.count("Every thread's stack:") == 1 and "most recent call first" in err  # (once per stalled call)
+    assert "ended after" in err and "serving again" in err
+
+
+def test_stall_exit_on_exits_after_failing_the_requests(monkeypatch, capfd):
+    """--stall-exit on (the container image): after failing the requests the server exits with status 70, so that
+    its supervisor starts it again."""
+    import os
+    codes = []
+    monkeypatch.setattr(os, "_exit", codes.append)
+    srv, (ra, *_rest) = stalled_run(monkeypatch, exit_on=True)
+    assert codes == [70] and ra.status_code == 503 and "the server exits (--stall-exit on)" in capfd.readouterr().err
+
+
+def test_the_stall_limit_follows_the_expected_time():
+    """auto: STALL_FACTOR times the call's tokens at the lane's measured seconds per token, at least STALL_FLOOR_S; a
+    number S fails the call at the larger of S and that; off: never."""
+    srv = AppServer(Engine())
+    srv.stall_s, srv.call_rate, srv.long_rate, srv.kind = "auto", 1e-3, 1e-2, "graph"  # (the CUDA graph engine)
+    assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S
+    assert srv.stall_limit("main", 100_000) == srv.STALL_FACTOR * 100_000 * 1e-3 > srv.STALL_FLOOR_S
+    assert srv.stall_limit("long", 10_000) == srv.STALL_FACTOR * 10_000 * 1e-2
+    srv.stall_s = 30.0
+    assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S and srv.stall_limit("main", 100_000) == 2000
+    srv.stall_s = None
+    assert srv.stall_limit("main", 100_000) is None
+
+
+def test_a_slow_engines_first_long_call_is_not_taken_for_a_stall():
+    """--stall-s auto on an engine other than the CUDA graph engine (CPU --mode eager, gguf, ...): before its first call
+    ends, the expected speed is SLOW_PRIOR (20 tokens/s), not the graph engine's 30k, so a 20k-token first request on a
+    CPU is not failed at the 300 s floor; the first call that ends replaces the prior with its measured speed,
+    and later ones average into it. The CUDA graph engine keeps its prior."""
+    srv = AppServer(Engine())
+    srv.stall_s, srv.kind = "auto", "eager"
+    assert srv.stall_limit("main", 20_000) == srv.STALL_FACTOR * 20_000 * srv.SLOW_PRIOR == 20_000
+    assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S
+    call = srv.engine_started(1000)
+    srv.calls_running[call] -= 50.0  # it ran 50 s: 20 tokens/s
+    srv.engine_done(call, 1000)
+    assert srv.call_measured and abs(srv.call_rate - 0.05) < 1e-3  # (the measurement, not 0.8 x the prior + ...)
+    assert abs(srv.stall_limit("main", 20_000) - srv.STALL_FACTOR * 20_000 * srv.call_rate) < 1e-6
+    graph = AppServer(Engine())
+    graph.stall_s, graph.kind = "auto", "graph"
+    assert graph.stall_limit("main", 20_000) == graph.STALL_FLOOR_S  # (30k tokens/s: the floor)
+
+
+def test_a_stalled_long_lane_fails_its_requests_and_refuses_new_long_ones():
+    """A long-lane engine call past its limit fails its requests and the long lane's queue; new long requests get 503
+    while it runs, the main lane is not refused, and the server serves again once the call ends."""
+    from basal.server import EngineStalled
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        srv = AppServer(Engine())
+        srv.stall_s = "auto"
+        running, queued = loop.create_future(), loop.create_future()
+        srv.long_entries = [([[1, 2]], [[3]], queued, None, None, 0.0, 2)]
+        call = object()
+        srv.watch(call, "long", 2, [running])
+        srv.on_stall(call, srv.watched[call], 400.0)
+        refused = None
+        try:
+            await srv.ask([], None, lane="long")
+        except EngineStalled as e:
+            refused = e
+        assert srv.stalled == {"long": call} and not srv.long_entries
+        main = srv.stalled.get("main")
+        srv.unwatch(call)
+        return running.exception(), queued.exception(), refused, main, srv.stalled
+    a, b, refused, main, after = asyncio.run(go())
+    assert isinstance(a, EngineStalled) and isinstance(b, EngineStalled) and isinstance(refused, EngineStalled)
+    assert main is None and after == {}
+
+
+def test_a_main_lane_stall_leaves_no_pending_entries_in_the_lane_gate(capfd):
+    """--long-lane with --stall-s: the main-lane entries a stall drains (the queue, the --scheduler backlog) were counted
+    pending in the lane gate when they were queued, and no engine call counts them done. They are dropped from it, so
+    once the stalled call ends the gate is empty and a long-lane call alone on the server does not wait at its slice
+    boundaries for a main-lane call that never comes (before: 3 stayed pending and between() waited until the stall
+    watcher failed the long call too)."""
+    import threading
+
+    from basal.server import EngineStalled, LaneGate
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        srv = AppServer(Engine())
+        srv.stall_s, srv.gate = "auto", LaneGate(0.0, cuda=False)
+        running = [loop.create_future() for _ in range(2)]  # the stalled call's two entries
+        queued = [loop.create_future() for _ in range(2)]
+        backlog = loop.create_future()
+        srv.gate.main_add(5)  # (as ask counts them: 2 in the call, 2 queued, 1 in the backlog)
+        for f in queued:
+            srv.queue.put_nowait(([[1, 2]], [[3]], f, None, None))
+        srv.backlog = [(([[1, 2]], [[3]], backlog, None, None), 0.0)]
+        call = object()
+        srv.watch(call, "main", 2, running)
+        srv.on_stall(call, srv.watched[call], 400.0)
+        during = srv.gate.pending
+        srv.gate.main_done(2, 0.0)  # the stalled call ends after all (forward's finally counts its batch)
+        srv.unwatch(call)
+        return [f.exception() for f in running + queued + [backlog]], during, srv.gate
+    errors, during, gate = asyncio.run(go())
+    assert all(isinstance(e, EngineStalled) for e in errors)
+    assert during == 2 and gate.pending == 0
+    gate.busy, gate.resumed = {"long": 1.0, "main": 0.0}, 0.0  # a long-lane call past its slice, over its share
+    done = threading.Event()
+    threading.Thread(target=lambda: (gate.between(0), done.set()), daemon=True).start()
+    assert done.wait(2.0)  # it does not wait for a main-lane call
+    assert "serving again" in capfd.readouterr().err
+
+
+def test_a_stalled_media_call_fails_its_request_and_those_waiting(monkeypatch, capfd):
+    """A media engine call (--media on) is a watched engine call too: past its limit it fails its request and the media
+    requests waiting for the media thread behind it (503 ENGINE_STALLED), /health answers 503, new media requests are
+    refused while it runs, and once it ends the server serves media again; the engine-call metrics count media calls.
+    Before, a hung media forward wedged the server silently."""
+    import threading
+
+    from test_media import MediaServer, png
+
+    from basal.server import EngineStalled, Server
+    monkeypatch.setattr(Server, "STALL_FLOOR_S", 0.3)
+    monkeypatch.setattr(Server, "STALL_POLL_S", 0.05)
+    srv = MediaServer([0.8, 0.2])
+    srv.stall_s, srv.stall_exit, srv.media_rate = "auto", False, 1e-3  # (a 0.3 s limit: the floor)
+    assert srv.stall_limit("media", 1) == 0.3
+    go, run = threading.Event(), srv.backend.run_media
+
+    def held(*a, **kw):  # the first media call hangs until go is set
+        if not go.is_set() and not getattr(held, "once", False):
+            held.once = True
+            go.wait(10)
+        return run(*a, **kw)
+    srv.backend.run_media = held
+    body = {"state": "", "lang": "pl", "media": [{"type": "image", "data": png()}],
+            "questions": {"q": {"type": "noul", "instructions": "Czy?"}}}
+
+    async def main():
+        watch = asyncio.get_running_loop().create_task(srv.stall_watch())
+        try:
+            a = asyncio.create_task(srv._run(body))
+            for _ in range(300):  # (the media call counts as a running engine call)
+                if srv.calls_running:
+                    break
+                await asyncio.sleep(0.01)
+            assert srv.calls_running, "the media call is not a watched engine call"
+            b = asyncio.create_task(srv._run(body))  # waits for the one media thread
+            ra, rb = await asyncio.gather(a, b, return_exceptions=True)
+            health = srv.health()
+            refused = (await asyncio.gather(srv._run(body), return_exceptions=True))[0]
+            go.set()
+            while srv.stalled:
+                await asyncio.sleep(0.02)
+            return ra, rb, health, refused, await srv._run(body), srv.engine_calls_done
+        finally:
+            go.set()
+            watch.cancel()
+    ra, rb, health, refused, rd, calls = asyncio.run(main())
+    assert all(isinstance(r, EngineStalled) for r in (ra, rb, refused)), (ra, rb, refused)
+    assert "past its limit" in str(ra) and "media lane is stalled" in str(refused)
+    assert health[1] == 503 and health[0]["status"] == "stalled"
+    assert rd["answers"]["q"]["type"] == "noul" and calls >= 2  # (the stalled call and the last one, at least)
+    err = capfd.readouterr().err
+    assert "(media lane, 1 queue entries" in err and "serving again" in err
+
+
+def test_the_media_lane_keeps_its_own_rate_and_no_slow_prior():
+    """The media lane's expected time is its prompts at media_rate (seconds per prompt), measured from media calls only:
+    SLOW_PRIOR and the first-call rule are the main lane's (an engine other than the CUDA graph engine before its first
+    main-lane call), so they neither raise a media call's limit nor are set by one, and a main-lane call does not
+    change media_rate."""
+    srv = AppServer(Engine())
+    srv.stall_s, srv.kind, srv.media_rate = "auto", "eager", 0.02  # (eager: SLOW_PRIOR on the main lane until measured)
+    assert srv.media_rate < srv.SLOW_PRIOR  # (so SLOW_PRIOR applied to media would raise its limit)
+    assert srv.stall_limit("media", 1000) == srv.STALL_FACTOR * 1000 * 0.02  # (400 s, not 1000 s at SLOW_PRIOR)
+    assert srv.stall_limit("main", 20_000) == srv.STALL_FACTOR * 20_000 * srv.SLOW_PRIOR
+    call = srv.engine_started(10, (), "media")
+    srv.calls_running[call] -= 5.0  # 10 prompts in 5 s
+    srv.engine_done(call, 10, "media")
+    assert abs(srv.media_rate - (0.8 * 0.02 + 0.2 * 0.5)) < 1e-3 and not srv.call_measured
+    assert srv.stall_limit("main", 20_000) == srv.STALL_FACTOR * 20_000 * srv.SLOW_PRIOR  # (still unmeasured)
+    rate = srv.media_rate
+    call = srv.engine_started(1000)
+    srv.calls_running[call] -= 2.0
+    srv.engine_done(call, 1000)
+    assert srv.call_measured and abs(srv.call_rate - 2e-3) < 1e-4 and srv.media_rate == rate
+
+
+def test_worker_exit_fails_admitted_and_changes_readiness():
+    from basal.server import EngineStalled, start_worker
+    import pytest
+    srv = AppServer(Engine())
+    async def go():
+        future = asyncio.get_running_loop().create_future()
+        srv.waiting = {future: [True, 0, "main"]}
+        async def broken():
+            raise RuntimeError("backend loop stopped")
+        await start_worker(srv, broken, "main")
+        with pytest.raises(EngineStalled):
+            await asyncio.wait_for(future, 1)
+        assert srv.health()[1] == 503
+        with pytest.raises(EngineStalled):
+            srv.overloaded()
+    asyncio.run(go())

@@ -1,14 +1,21 @@
 // Compile-time checks (tsc --noEmit -p test/tsconfig.json): answers are typed by the question's type.
 import {
   Basal,
+  BasalError,
   type ActAnswer,
   type Answer,
   type ChoiceAnswer,
+  type ChoiceQuestion,
+  type DecisionRulesInfo,
   type DecisionResponse,
+  type FailOpen,
   type FallbackChoiceAnswer,
   type MultiAnswer,
   type NoulAnswer,
+  type QuestionError,
+  type QuestionTrace,
   type RankAnswer,
+  isQuestionError,
 } from "../src/index.js";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -29,6 +36,11 @@ async function check(b: Basal) {
   const set: string[] | undefined = r.c?.answer_set;
   const p: number | undefined = r.y?.probabilities.true;
   void [choice, set, p];
+  // a multi answer has a threshold only with objective "threshold" (else objective and expected_score)
+  // @ts-expect-error threshold may be absent
+  const th: number = r.m!.threshold;
+  const thOrNot: number | undefined = r.m?.threshold;
+  void [th, thOrNot];
   if (r.c && r.c.answered_by !== "fallback") {  // basal's own answer: calibrated probabilities
     const conf: number = r.c.confidence;
     const probs: Record<string, number> = r.c.probabilities;
@@ -54,6 +66,98 @@ async function check(b: Basal) {
   const skipped: string[] | undefined = full.usage.skipped;
   const cut: number | undefined = full.usage.truncated?.dropped_tokens;
   void [skipped, cut];
+
+  // timeouts, retries and fail-open: per client and per call
+  const failOpen: FailOpen = (error, questions) => {
+    const wait: number | undefined = error.retryAfter;
+    void wait;
+    return Object.fromEntries(Object.keys(questions).map((k) => [k, null]));
+  };
+  const robust = new Basal({ timeout: 5, retries: 2, backoff: 0.2, failOpen });
+  await robust.yesNo("s", "?", {}, { timeout: 1, failOpen: false });
+  await robust.decide("s", { q: { type: "noul", instructions: "?" } }, { timeout: 1, failOpen: async () => ({}) });
+  await robust.guard("s", { kind: "output", timeout: 1, failOpen: () => ({}) });
+  await robust.route("s", { timeout: 1 });
+  await robust.preset("s", "triage", "en", undefined, { timeout: 1, failOpen });
+  const health = await robust.health(undefined, { timeout: 1 });
+  const longRunning: number | undefined = health.long?.running;  // (a server with a long lane)
+  const other: unknown = health["engine_call_s"];  // (fields a newer server adds)
+  void [longRunning, other];
+  await robust.capabilities(undefined, { timeout: 1 });
+  // @ts-expect-error failOpen returns the answers by name
+  new Basal({ failOpen: () => 5 });
+  // with failOpen (the client's or the call's) an answer may be null (a question it leaves out) and has no trace
+  const opened = new Basal({ failOpen: () => ({}) });
+  const fo = await opened.yesNo("s", "?");
+  ok<Equal<typeof fo, NoulAnswer | null>>();
+  // @ts-expect-error a fail-open answer may be null
+  const foNoul: number = fo.noul;
+  const foTraced = await opened.yesNo("s", "?", {}, { trace: true });
+  ok<Equal<typeof foTraced, (NoulAnswer & { trace?: QuestionTrace }) | null>>();
+  const foChoice = await opened.choice("s", "?", ["a", "b"]);
+  ok<Equal<typeof foChoice, ChoiceAnswer | FallbackChoiceAnswer | null>>();
+  const callOpened = await b.yesNo("s", "?", {}, { failOpen: () => ({}) });
+  ok<Equal<typeof callOpened, NoulAnswer | null>>();
+  const notOpened = await opened.yesNo("s", "?", {}, { failOpen: false });
+  ok<Equal<typeof notOpened, NoulAnswer>>();
+  const foDecide = await opened.decide("s", { y: { type: "noul", instructions: "?" } }, { trace: true });
+  ok<Equal<typeof foDecide.y, (NoulAnswer & { trace?: QuestionTrace }) | null>>();
+  void foNoul;
+
+  // basal 3.0 servers: trace and errors per question shape the answers' types; files are Blobs; capabilities typed
+  const Y = { y: { type: "noul", instructions: "?" } } as const;
+  const traced = await b.decide("s", Y, { trace: true });
+  ok<Equal<typeof traced.y, (NoulAnswer & { trace: QuestionTrace }) | null>>();
+  const reason: string | undefined = traced.y?.trace.reason;
+  const perQuestion = await b.decide("s", Y, { errors: "per_question" });
+  ok<Equal<typeof perQuestion.y, NoulAnswer | QuestionError | null>>();
+  if (perQuestion.y && !isQuestionError(perQuestion.y)) {
+    const noul: number = perQuestion.y.noul;
+    void noul;
+  }
+  // @ts-expect-error with errors per question an answer may be a QuestionError
+  const unchecked: number | undefined = perQuestion.y?.noul;
+  const plainAnswers = await b.decide("s", Y, { errors: "request", timeout: 1, trace: false });
+  ok<Equal<(typeof plainAnswers)["y"], NoulAnswer | null>>();
+  const both = await b.yesNo("s", "?", {}, { trace: true, errors: "per_question" });
+  ok<Equal<typeof both, (NoulAnswer & { trace: QuestionTrace }) | (QuestionError & { trace: QuestionTrace })>>();
+  const plainOne = await b.yesNo("s", "?");
+  ok<Equal<typeof plainOne, NoulAnswer>>();
+  const plainChoice = await b.choice("s", "?", ["a", "b"], { max_error: 0.05 });
+  ok<Equal<typeof plainChoice, ChoiceAnswer | FallbackChoiceAnswer>>();
+  const whole = await b.request("s", Y, { trace: true, errors: "per_question" });
+  ok<Equal<typeof whole.answers.y, NoulAnswer | QuestionError | null>>();
+  const why: QuestionTrace | undefined = whole.trace?.["y"];
+  const failed: string[] | undefined = whole.usage.errors;
+  await b.decide("s", Y, { files: [new Blob([new Uint8Array(1)], { type: "image/png" }), new File([], "a.wav")] });
+  // @ts-expect-error files are Blobs or Files (bytes: new Blob([bytes], { type }))
+  await b.decide("s", Y, { files: [new Uint8Array(1)] });
+  const caps = await b.capabilities();
+  const multipart: boolean = caps.request.media_upload.includes("multipart");
+  const perKey: number | null | undefined = caps.router?.max_requests_per_key;
+  const cache: number | undefined = caps.limits.response_cache?.ttl_s;
+  void [reason, unchecked, why, failed, multipart, perKey, cache];
+
+  // decision rules (experimental): a noul or score question selects one; its answer's decision is typed
+  const ruled = await b.decide("s", {
+    y: { type: "noul", instructions: "?", decision_rule: "builtin:argmax-v1" },
+    s: { type: "score", instructions: "?", criteria: ["low", "high"], decision_rule: "refund" },
+  });
+  const key: string | undefined = ruled.y?.decision?.key;
+  const certification: "map" | "none" | undefined = ruled.s?.decision?.certification;
+  const rulesId: string | null | undefined = ruled.s?.decision?.rules_id;
+  const decided = await b.yesNo("s", "?", {}, { decision_rule: "builtin:argmax-v1" });
+  const refused: string | undefined = new BasalError("validation", "?", { status: 422, decisionRulesCode: "no_rules" })
+    .decisionRulesCode;
+  // @ts-expect-error a choice question selects no decision rule
+  const notRuled: ChoiceQuestion = { type: "choice", instructions: "?", criteria: ["a", "b"], decision_rule: "x" };
+  void [key, certification, rulesId, decided.decision?.index, refused, notRuled];
+  // GET /v1/models' decision_rules: per rule its request conditions too
+  const info = (await b.models())[0]?.decision_rules;
+  const conditions: { facts: "off" | "auto"; early_exit: string | null; media: false } | undefined =
+    info?.rules["refund"]?.request;
+  const typed: DecisionRulesInfo | null | undefined = info;
+  void [conditions, typed];
 
   // @ts-expect-error a choice question needs criteria
   await b.decide("s", { q: { type: "choice", instructions: "?" } });

@@ -29,7 +29,9 @@ on these prompts. Check the quality on your own data.
    when it fits). Each request's state is your state plus its list, and every candidate in it is one yes / no
    question, `{candidate}` in the instructions naming it. A request reads its state once and judges its candidates
    side by side, which makes their probabilities comparable; the paper found this gain levels off at about 50
-   candidates per request. All requests go through the server's queue together, so they are batched.
+   candidates per request. The requests go through the server's queue together, so they are batched: up to 256 of
+   a request at once (the 200 of 10,000 candidates at the default `chunk` all together), and at most half of
+   `--max-requests`.
 2. **Final choice** (`top` >= 2, default 20): one choice question over the top candidates by P(yes), its options their
    names in the list. Its probabilities reorder them; the others keep their order. When one request held every
    candidate, the choice reads that request's state again: with `basal-serve --state-cache-gb N` the state is a cache
@@ -40,7 +42,7 @@ on these prompts. Check the quality on your own data.
 | `instructions` | (required) | the yes / no question; `{candidate}` names the candidate (`Passage 7`) |
 | `candidates` | (required) | `{key: text}`, `[text, ...]` (keys `"0"`, `"1"`, ...) or `[{"key", "text", "group"}]`; at most 10,000 per request, all its rank questions together (`basal-serve --rank-max-candidates N`) |
 | `label`, `list_title` | `Candidate`, none | how the list names its entries, and its heading line |
-| `chunk` | 50 | candidates per request; 0 = all in one request when it fits the model's context, else 50 |
+| `chunk` | 50 | candidates per request; 0 = all in one request when it fits the model's context and the server's `--max-branches`, else 50 |
 | `top` | 20 | the final choice's shortlist, at most the model's options per question; 0 = no choice |
 | `choice_instructions` | `Which candidate is the best match?` | the final choice's question |
 | `choice_context` | `auto` | `screen` (the screening state; needs one request), `shortlist`, or `auto` (screen when it can) |
@@ -53,7 +55,7 @@ The answer: `{"type": "rank", "ranking": [{"key", "score", "choice"?, "yes"?}, .
 when a prior is given. `usage` sums all requests (`usage.requests`). Other questions of the same request are answered
 as usual over your state. Not available with media, `ask_if`, `coverage`, `max_error` or `evidence`.
 
-In Python: `Basal(url, timeout=600).rank(state, "Does {candidate} ...?", candidates, top=20)` (`basal.client`); a large
+In Python: `Basal(url, timeout=600).rank(state, "Does {candidate} ...?", candidates, top=20)` (`basal_sdk`); a large
 ranking takes many engine calls, so give the client a timeout to match. `GET /health` counts each request of a rank
 question as in flight, and `--log-decisions` logs each of them.
 
@@ -74,20 +76,23 @@ question as in flight, and `--log-decisions` logs each of them.
 ## basal-navigate
 
 ```bash
-basal-navigate build docs/ -o tree.jsonl                  # Markdown, HTML, text or JSONL documents
+basal-navigate build docs/ -o tree.jsonl                  # Markdown, HTML, text, JSONL or PDF documents
 basal-serve --model Remek/basal-omni-1.0-max --state-cache-gb 16 &
 basal-navigate search tree.jsonl "How long does a visa take?" --url http://127.0.0.1:8000
 ```
 
 ```python
-from basal.client import Basal
 from basal.navigate import Navigator, Tree
+from basal_sdk import Basal
 
 nav = Navigator(Basal("http://127.0.0.1:8000", timeout=600), Tree.load("tree.jsonl"),
                 levels=[{"keep": 2, "sure": 0.8}, {"keep": 10}], final={"top": 20})
 for hit in nav.search("How long does a visa take?", k=5)["passages"]:
     print(hit["score"], hit["id"], hit["text"][:80])
 ```
+
+For agents, `basal-serve --mcp on --mcp-tree tree.jsonl` (or `basal-mcp --tree tree.jsonl`) serves the same search as
+the MCP tools `navigate` and `read_page` ([MCP.md](MCP.md#navigate-a-document-collection-30)).
 
 At each level, one `rank` request (yes / no only) judges the candidates under the branches kept so far: the state is
 the query and every candidate's description, the question for a page "Is the information needed to answer the user's
@@ -114,6 +119,44 @@ corpus.
   "requests", "ms"}], "latency_ms"}`. `basal-navigate search --queries q.jsonl` runs a file of queries (`{"id",
   "query" | "turns", "pin"?, "extra"?}` per line) and writes one JSON line per query.
 
+### A calibrated cut-off: how many pages to open (3.0)
+
+A fixed `keep` opens the same number of pages for every query: too many for an easy one, sometimes too few for a hard
+one. `basal-navigate calibrate` fits, on your labelled queries, the score a branch needs at each level to be opened,
+so that the page with the answer is opened with at least the probability you ask for:
+
+```bash
+basal-navigate calibrate tree.jsonl labels.jsonl --url http://127.0.0.1:8000 --coverage 0.9 -o cutoff.json
+basal-navigate search tree.jsonl "How long does a visa take?" --levels @cutoff.json
+```
+
+- **Labels** (JSONL): `{"id"?, "query" | "turns", "pages": [page ids] | "passages": [passage ids]}` per line: the
+  pages that hold the answer (a passage counts its page). It needs labelled queries of your own, like those the search
+  will get: the guarantee is for queries drawn the same way, on this tree, with this model and these settings. A few
+  hundred is a good start; the tool says how many a level needs.
+- **Method**: the queries are split into FIT and CERT (`--cert-share`, 0.5; `--seed`). From the top, level by level,
+  each FIT query whose answer can still be reached is searched down to that level, with the levels above it already
+  cut, and the score of its answer's branch there is kept. With n scores and `alpha = (1 - coverage) / L` for the L
+  levels down to the deepest answer page, the level's cut-off is the `floor((n + 1) * alpha)`-th smallest score
+  (split conformal). A new query's answer branch then scores at least that with probability at least `1 - alpha`, so
+  every level keeps it with probability at least `coverage` (a union bound: conservative). When `n < 1 / alpha - 1`
+  that quantile does not exist, and the tool stops and says how many queries the level needs, rather than rounding.
+  Each level searches its queries again from the top. If the server's scores have moved since the last pass (a warm
+  `--state-cache-gb` server, see below), a level above can now prune an answer branch that sat at its cut-off. That
+  query is then lost there, as a new one would be: the level is fitted on the others, and the report counts it
+  (`lost`).
+- **The levels it writes**: `{"min_p": <cut-off>, "keep": --max-keep}` for each level down to the answer pages (at
+  least one branch, at most `--max-keep`, 50; the cap can only cost coverage, and CERT measures it with the cap), then
+  `--levels` for the levels inside the pages (default `keep` 10).
+- **The report**, also in the file: per level the n, alpha, cut-off and FIT queries lost; on CERT, the share of
+  queries whose answer page was opened and the pages opened (mean, 90th percentile, max), and the same for the given
+  `--levels`. On a stub tree of 30 pages (`tests/test_navcut.py`, 8 seeds of 160 synthetic queries) `--coverage 0.9`
+  opened 2.4 pages on average with a CERT coverage of 0.92, where `keep` 10 opened 10.
+- **`--levels @cutoff.json`** checks the file against the server: a cut-off fitted on another model (name or revision
+  in `GET /v1/models`) stops the search unless `--force`, since its scores are that model's; another mode or noul
+  temperature, another tree (its sha256) or other settings (`--style`, `--lang`, `--chunk`, `--order`) warn. `@FILE`
+  may also hold a plain list of levels; a file saved on Windows (a BOM, UTF-16) is read as the tree is.
+
 ### The tree
 
 A JSONL file, one node per line, children in reading order: `{"id", "parent" (null at the top), "kind" ("topic",
@@ -128,12 +171,29 @@ directly.
   title and top headings; passages are paragraphs, list items and table rows (HTML: `p`, `li`, `tr`, `dt`, `dd`,
   `pre`, `blockquote`) with their heading path; longer than `--max-chars` (2,000) they are split at sentence ends; a
   page's id is its path in its input without the suffix (`guide/install`), with the input's folder in front when two
-  inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document;
+  inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document, and it is
+  written whole or not at all (a build that fails or is interrupted leaves the tree that was there); a JSONL line that
+  is not a JSON object stops the build with its file and line, as it stops `search` in the tree or in `--queries`;
+- a PDF (3.0; `uv pip install 'basal-engine[pdf]'`: pypdf, pure Python, BSD-3-Clause) gives one page per PDF page with
+  text: `manual/p12`, titled `manual (p. 12)`, its passages the page's paragraphs (split at sentence ends past
+  `--max-chars`) under the heading path of the PDF's outline at that page; the page reads as its title, the outline
+  headings that start on it and the start of its text. Pages without text (scanned: run OCR first) and pages pypdf
+  cannot read are left out and counted on stderr. A character a broken font map gives that UTF-8 cannot hold (a lone
+  surrogate) is read as U+FFFD (�). An encrypted PDF is read when it opens without a password. Without the extra, a
+  PDF stops the build with the install line;
+- a PDF is read in a separate process within limits, so a hostile file cannot take the build's memory or time: at
+  most `--pdf-max-mb` (100) on disk, checked before it is opened, `--pdf-max-pages` (2,000) and `--pdf-seconds` (300,
+  wall clock; the reader's CPU time too), 100,000 characters kept per page and 10 million per file, and 2 GB of
+  memory for the reader on Linux (where the kernel enforces it). pypdf itself gives up a stream that decompresses past
+  75 MB; that page is left out. A file beyond `--pdf-max-mb`, `--pdf-max-pages` or `--pdf-seconds` stops the build
+  with that option to raise; one past the 10 million characters or the reader's memory stops it too, at a fixed limit
+  that no option raises (split such a PDF);
 - `--split-long N` adds a section per top heading under pages with more than N passages;
-- `--group-dirs` makes folders (or JSONL `group`) topics above their pages;
+- `--group-dirs` makes folders (or JSONL `group`) topics above their pages, and a PDF the topic of its pages
+  (`Document manual: <its top outline headings>`);
 - `--clusters K [--max-children M]` groups the pages into K topics by k-means over TF-IDF vectors of their title and
   first passage, splitting a topic of more than M pages again; a topic reads as its most central titles and top terms.
-  It needs `pip install 'basal[navigate]'` (scikit-learn); in Python, `basal.navtree.cluster(texts, k, embed=fn)`
+  It needs `pip install 'basal-engine[navigate]'` (scikit-learn); in Python, `basal.navtree.cluster(texts, k, embed=fn)`
   takes your own embedding function. The default install needs nothing new.
 
 Descriptions decide what can be found: a branch whose description does not show what it holds is pruned. Pruning is
@@ -182,6 +242,55 @@ on average (9,760-14,159), so `--split-at 10000` sent it as two requests for 99 
   one client and 0.045 at 8 clients, where the engine batches requests of different searches together.
 - **Memory:** at 8 concurrent clients the card reached 79.1 of its 80 GB (no request failed). 8 clients finished no
   sooner per question than one, so for headroom run one search at a time on an 80 GB card.
+
+### Reusing states across queries (3.0)
+
+With `basal-serve --state-cache-gb N`, a request whose state begins as a cached one computes only the rest. What a
+search reuses from earlier searches:
+
+- **`--order candidates_first` is required.** It puts each request's list before the query (the list, then `User's
+  question: ...`), so a later request over the same list continues the cached one and computes only its query and
+  questions. With the default `state_first` the query comes first and no state is shared between queries;
+  `basal-navigate search` says so in one line when the server keeps its states on disk (`--state-cache-dir`). The
+  order changes the prompts, so scores differ from `state_first`'s ([the measured results](#measured-results) of
+  2.5 used `state_first`).
+- **Across queries, the top level and identical frontiers.** The top level's list is the same for every query. A
+  deeper level is the children of the branches kept above it, so its lists are the same only when another query kept
+  the same branches; a level reached through other branches is computed. (A level's requests are packed 50 candidates
+  at a time with a node's children together, so a request can also share the beginning of its list, such as a large
+  page's first passages.)
+- **The same query again** reads every state from the cache, while it holds them.
+- **After a restart** `basal-serve --state-cache-dir DIR` reads the stored states back from disk
+  ([SERVING.md](SERVING.md#the-state-caches-disk-tier-30)), with the answers they gave from memory. On an H100 that
+  is no faster than computing them (below).
+- **Scores can move slightly.** A search that reads cached states, from memory or disk, can give scores that differ
+  from a cold run's, as before 3.0: the forwards over a cached state have other shapes than a cold one's. In the run
+  below, the same 8 queries again kept their top 10 passages in the same order, with scores within 0.0024 of the cold
+  run's from memory and 0.0051 from disk. After 8 other queries had filled the cache, scores moved by up to 0.036
+  against a cold run: 4 of 8 queries swapped 1 or 2 of their top 10 passages, 1 of them its first. A branch near a
+  level's cut-off (`keep`) can then be kept or pruned the other way.
+
+Measured once, for 3.0, with basal-omni-1.0-mini (`--mode fast --state-cache-gb 40`, one H100 80 GB), on a tree of
+this repository's docs (24 pages, 3,100 passages; the last stage read 977 to 1,709 passages in 24 to 42 requests),
+two sets of 8 questions (Q and P) with `--order candidates_first`, one search at a time:
+
+| | time for 8 searches | |
+|---|---|---|
+| Q, cold | 45.4 s | |
+| Q again, same server (memory) | 25.8 s | 1.76x faster |
+| Q again after a restart (`--state-cache-dir`: from disk) | 48.3 s | 0.94x (slower) |
+| P, cold | 42.0 s | |
+| P after Q (the top level and identical frontiers, memory) | 35.6 s | 1.18x faster |
+
+- **Memory pays off, disk does not here.** A request's state (50 passages, a few thousand tokens) is a file of about
+  100 MB; reading it back took longer than computing it. Writing the files cost nothing measurable (Q again: 25.9 s
+  without the disk tier, 25.8 s with it).
+- **The cache must hold a run.** With `--state-cache-gb 8` (about 77 such states, under a third of what 8 searches
+  store) the same queries again were only 1.22x faster (40.2 s against 48.9 s cold).
+- **States read back give the answers they gave from memory.** 24 such requests (6 lists, 4 queries each, one at a
+  time so that every state was written) were byte-identical after a restart. In the search runs, a level's 24 to 42
+  requests at once filled the disk tier's queue: 309 of 539 writes were dropped, and those states were computed again
+  after the restart.
 
 ## Measured results
 
